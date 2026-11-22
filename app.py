@@ -1,7 +1,12 @@
 import html
-import streamlit as st
-import pandas as pd
+import json
+import os
+from datetime import datetime, timedelta, timezone
+
+import altair as alt
 import folium
+import pandas as pd
+import streamlit as st
 from streamlit_folium import st_folium
 
 from Modules.data_loader import load_facilities
@@ -17,68 +22,275 @@ st.set_page_config(
     page_title="ARES Intelligence",
     page_icon="🌐",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
+JM_TZ = timezone(timedelta(hours=-5))  # Jamaica: EST, no daylight saving
+PARISH_GEOJSON = "Data/jamaica_parishes.geojson"  # optional (geoBoundaries); drawn if the file exists
+
+# CARTO's free dark tiles now return an "API KEY REQUIRED" watermark, so use key-free basemaps.
+# Switch BASEMAP to "osm_dark" if Esri tiles are blocked on your network.
+BASEMAP = "esri"
+ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/{layer}/MapServer/tile/{{z}}/{{y}}/{{x}}"
+ESRI_ATTR = "Tiles © Esri — Esri, HERE, Garmin, © OpenStreetMap contributors"
+
 # ---------------------------------------------------------------------
-# ARES VISUAL SYSTEM
+# DESIGN TOKENS
+# ---------------------------------------------------------------------
+STATUS_COLOR = {"Operational": "#35D399", "Degraded": "#E9B44C", "Offline": "#F07178", "Unknown": "#7F93AA"}
+RISK_COLOR = {"Low": "#35D399", "Moderate": "#E9B44C", "Elevated": "#F0914A", "High": "#F07178", "Very High": "#D6455D"}
+RAIN_BINS = [(1, "#6F8AA6", "< 1 mm"), (5, "#4FA3E0", "1-5"), (15, "#2F7FE6", "5-15"),
+             (30, "#8B6CF0", "15-30"), (float("inf"), "#D05BE0", "30+ mm")]
+GREY = "#7F93AA"
+MODES = ["All Intelligence", "Weather", "Operations", "Predictive Risk"]
+PAGES = ["Overview", "Intelligence Map", "Weather", "Infrastructure", "Risk Assessment",
+         "Simulation Centre", "Alerts", "Reports"]
+NAV_ICONS = [":material/grid_view:", ":material/map:", ":material/cloud:", ":material/apartment:",
+             ":material/warning:", ":material/science:", ":material/notifications:", ":material/description:"]
+
+ICONS = {
+    "building": '<path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4M10 10h4M10 14h4M10 18h4"/>',
+    "grid": '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
+    "warn": '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4M12 17h.01"/>',
+    "bell": '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>',
+    "search": '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+    "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
+    "target": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4"/>',
+    "help": '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01"/>',
+}
+
+
+def svg(name, size=16, color="currentColor", sw=1.8):
+    return (f'<svg width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+            f'stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round">{ICONS[name]}</svg>')
+
+
+FLAG = ('<svg width="26" height="17" viewBox="0 0 24 16" style="border-radius:3px"><rect width="24" height="16" fill="#111"/>'
+        '<polygon points="0,0 24,0 12,8" fill="#009B3A"/><polygon points="0,16 24,16 12,8" fill="#009B3A"/>'
+        '<path d="M0 0L24 16M24 0L0 16" stroke="#FED100" stroke-width="3"/></svg>')
+
+# ---------------------------------------------------------------------
+# ARES VISUAL SYSTEM (CSS)
 # ---------------------------------------------------------------------
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
-:root {
- --bg:#070D17; --sidebar:#0A1321; --panel:#0E1A2B; --panel2:#122239;
- --line:#20334B; --text:#E8F0FA; --muted:#8497AD; --cyan:#48C8E8;
- --blue:#4387F5; --green:#36C98A; --amber:#E9B44C; --red:#F16C72;
-}
-html,body,[class*="css"],.stApp {font-family:'Manrope',sans-serif;color:var(--text);}
-.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"] {background:var(--bg);}
-[data-testid="stHeader"],[data-testid="stToolbar"],#MainMenu,footer,
-[data-testid="stDeployButton"],[data-testid="stAppDeployButton"] {display:none !important;visibility:hidden !important;}
-[data-testid="stSidebar"],[data-testid="stSidebarNav"] {display:none !important;}
-.block-container {max-width:1900px;padding:1.35rem 2.2rem 3rem 2.2rem;}
-h1,h2,h3,h4 {color:var(--text)!important;letter-spacing:-.45px;}
-h1 {font-size:29px!important;font-weight:800!important;}
-h2 {font-size:19px!important;font-weight:750!important;}
-h3 {font-size:14px!important;font-weight:750!important;}
-p, label, .stCaption {color:#B7C5D5;}
-small {color:var(--muted);}
-div[data-testid="stVerticalBlock"] {gap:.75rem;}
-div[data-testid="stMetric"] {background:transparent;border:0;padding:0;}
-div[data-testid="stMetricLabel"] {color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:1px;}
-div[data-testid="stMetricValue"] {color:var(--text);font-weight:800;}
-.stButton>button {background:#132A40;color:#BDEEFF;border:1px solid #28506A;border-radius:8px;font-weight:700;min-height:38px;}
-.stButton>button:hover {background:#1A3C57;border-color:var(--cyan);color:white;}
-.stSelectbox>div>div,.stTextInput input,.stNumberInput input {background:#101F33;color:var(--text);border-color:var(--line);}
-[data-testid="stDataFrame"],[data-testid="stTable"] {border:1px solid var(--line);border-radius:10px;}
-hr {border-color:var(--line);}
-.ares-top {display:flex;justify-content:space-between;align-items:center;padding:13px 18px;background:#0B1727;border:1px solid var(--line);border-radius:12px;margin-bottom:18px;}
-.brand {font-size:17px;font-weight:800;letter-spacing:2px;color:#F2F7FC;}
-.brand b {color:var(--cyan);}
-.eyebrow {font-size:9px;letter-spacing:1.6px;color:#71869D;font-weight:800;margin-top:4px;}
-.top-status {font:500 10px 'DM Mono',monospace;color:var(--green);letter-spacing:1px;text-align:right;}
-.top-meta {font:10px 'DM Mono',monospace;color:var(--muted);text-align:right;margin-top:5px;}
-.section-kicker {font:700 9px 'DM Mono',monospace;color:var(--cyan);letter-spacing:1.7px;text-transform:uppercase;margin:3px 0 7px;}
-.page-sub {color:var(--muted);font-size:12px;margin-top:-12px;margin-bottom:18px;}
-.metric {background:linear-gradient(145deg,#12233A,#0D1929);border:1px solid var(--line);border-radius:11px;padding:15px 16px;min-height:108px;}
-.metric .k {font:700 9px 'DM Mono',monospace;letter-spacing:1.2px;color:#8CA2B9;}
-.metric .v {font-size:27px;font-weight:800;color:#F3F7FC;margin-top:11px;line-height:1.1;}
-.metric .d {font-size:10px;color:#758BA3;margin-top:7px;}
-.panel {background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:17px 18px;margin-bottom:12px;}
-.panel-title {font-size:13px;font-weight:800;color:#EAF3FC;}
-.panel-sub {font-size:10px;color:#7388A0;margin-top:4px;margin-bottom:12px;}
-.pill {display:inline-block;border:1px solid #29465E;background:#10283B;color:#8EDCF2;border-radius:30px;padding:4px 9px;font:9px 'DM Mono',monospace;letter-spacing:.7px;}
-.note {background:#10253A;border-left:3px solid var(--cyan);padding:11px 13px;border-radius:5px;color:#B9CADB;font-size:11px;line-height:1.6;}
-.nav-label {font:800 9px 'DM Mono',monospace;color:#627B94;letter-spacing:1.5px;padding:8px 2px;}
-div[data-testid="stVerticalBlock"]:has(.nav-anchor) {background:#0A1422;border:1px solid #1D3046;border-radius:13px;padding:14px 12px;min-height:78vh;}
-.nav-anchor {font-size:9px;letter-spacing:1.5px;color:#637B94;font-weight:800;padding:5px 2px 10px;}
-div[data-testid="stVerticalBlock"]:has(.nav-anchor) .stButton>button {width:100%;text-align:left;background:transparent;border:1px solid transparent;color:#9CB0C5;padding:8px 10px;font-size:11px;}
-div[data-testid="stVerticalBlock"]:has(.nav-anchor) .stButton>button:hover {background:#13283D;border-color:#29465E;color:#EAF8FF;}
-div[data-testid="stVerticalBlock"]:has(.nav-anchor) [data-testid="stMarkdownContainer"] p {font-size:10px;color:#7388A0;}
-div[data-testid="stPlotlyChart"],div[data-testid="stMap"] {border-radius:10px;overflow:hidden;}
-@media(max-width:900px){.block-container{padding:1rem .8rem 2rem}.ares-top{padding:10px}.metric .v{font-size:22px}}
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+:root{--bg:#0A101D;--side:#0B1322;--card:#0F192B;--line:#1A2A41;--text:#E7EFF9;--muted:#8093AA;--dim:#5E7390;
+--cyan:#4CC9E0;--green:#35D399;--amber:#E9B44C;--red:#F07178;--purple:#B79CF0;}
+
+/* base */
+.stApp,.stApp p,.stApp label,.stApp input,.stApp button,.stApp textarea,.stApp li,
+.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"]{font-family:'Inter',sans-serif;}
+.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"]{background:var(--bg);color:var(--text);}
+[data-testid="stHeader"],[data-testid="stToolbar"],#MainMenu,footer,[data-testid="stDeployButton"],
+[data-testid="stAppDeployButton"],[data-testid="stStatusWidget"]{display:none!important;}
+.block-container{max-width:none!important;padding:1.1rem 1.7rem 2.5rem 1.7rem!important;}
+[data-testid="stMain"] [data-testid="stVerticalBlock"]{gap:.9rem;}
+hr{border-color:var(--line);}
+.stApp [data-testid="stCaptionContainer"],.stApp .stCaption{color:var(--muted);font-size:11px;}
+
+/* sidebar */
+[data-testid="stSidebar"]{background:var(--side)!important;border-right:1px solid var(--line);width:252px!important;min-width:252px!important;max-width:252px!important;}
+[data-testid="stSidebarCollapseButton"],[data-testid="stSidebarCollapsedControl"],[data-testid="collapsedControl"]{display:none!important;}
+[data-testid="stSidebarContent"]{background:var(--side);}
+[data-testid="stSidebarUserContent"]{padding:1.3rem .9rem 1rem .9rem;}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:.2rem;}
+.logo{display:flex;align-items:center;gap:11px;padding:2px 6px 0;}
+.logo-t{font-size:23px;font-weight:800;letter-spacing:1.5px;color:#F2F7FC;line-height:1;}
+.logo-s{font-size:8px;letter-spacing:5.2px;color:var(--dim);margin-top:5px;}
+.nav-label{font-size:10px;letter-spacing:1.4px;color:var(--dim);font-weight:600;padding:22px 8px 14px;}
+[data-testid="stSidebarHeader"]{display:none!important;}
+[data-testid="stSidebar"] .stButton,[data-testid="stSidebar"] [data-testid="stButton"],
+[data-testid="stSidebar"] .stElementContainer:has(.stButton){position:relative;width:100%!important;}
+[data-testid="stSidebar"] .stButton>button{white-space:nowrap;}
+[data-testid="stSidebar"] .stButton>button{width:100%;justify-content:flex-start;background:transparent;border:1px solid transparent;
+ color:#9DB0C6;font-size:13px;font-weight:500;min-height:42px;padding:.45rem .8rem;border-radius:9px;box-shadow:none;}
+[data-testid="stSidebar"] .stButton>button>div{justify-content:flex-start;}
+[data-testid="stSidebar"] .stButton>button p{color:inherit!important;font-size:13px;}
+[data-testid="stSidebar"] .stButton>button:hover{background:#111F33;color:#EAF6FF;border-color:transparent;}
+[data-testid="stSidebar"] .stButton>button[kind="primary"],
+[data-testid="stSidebar"] .stButton>button[data-testid="stBaseButton-primary"]{
+ background:linear-gradient(90deg,#14384A,#102A3D);border-color:#1F5568;color:#EAF9FF;font-weight:600;box-shadow:inset 3px 0 0 var(--cyan);}
+.side-card{background:#0E1B2C;border:1px solid var(--line);border-radius:11px;padding:12px 14px;}
+.side-card .a{font-size:10px;font-weight:700;letter-spacing:.5px;color:var(--green);white-space:nowrap;}
+.side-card .b{font-size:11px;color:#9DB0C6;margin-top:8px;white-space:nowrap;}
+.side-card .c{font-size:10px;color:var(--dim);margin-top:4px;}
+.side-help{display:flex;align-items:center;gap:9px;color:#9DB0C6;font-size:12px;padding:16px 8px 8px;border-top:1px solid var(--line);margin-top:16px;white-space:nowrap;}
+.side-tag{font-size:10px;color:var(--dim);line-height:1.5;padding:6px 8px;}
+
+/* top bar + page header */
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:0 0 14px;border-bottom:1px solid var(--line);margin-bottom:18px;}
+.tb-l{display:flex;align-items:center;gap:22px;}
+.tb-k{font-size:9px;letter-spacing:1.3px;color:var(--dim);font-weight:600;}
+.tb-v{font-size:14px;font-weight:600;color:#EAF1FA;margin-top:3px;}
+.env-pill{font-size:10px;font-weight:700;letter-spacing:1px;color:var(--amber);background:#2A2414;border:1px solid #4A3C18;border-radius:7px;padding:7px 14px;}
+.tb-r{display:flex;align-items:center;gap:12px;}
+.chip{display:flex;align-items:center;gap:9px;background:#0F1A2C;border:1px solid var(--line);border-radius:9px;padding:8px 14px;font-size:13px;color:#D6E2F0;}
+.search{display:flex;align-items:center;gap:9px;background:#0F1A2C;border:1px solid var(--line);border-radius:9px;padding:9px 14px;width:270px;color:var(--dim);font-size:12px;}
+.search kbd{margin-left:auto;font:10px 'Inter',sans-serif;color:var(--dim);}
+.bell{position:relative;color:#9DB0C6;display:flex;padding:0 6px;}
+.bell i{position:absolute;top:-2px;right:3px;width:7px;height:7px;border-radius:50%;background:var(--amber);}
+.user{display:flex;align-items:center;gap:10px;color:#9DB0C6;}
+.user b{display:block;font-size:12px;color:#E7EFF9;font-weight:600;}
+.user small{font-size:10px;color:var(--dim);}
+.ph{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px;}
+.ph-t{font-size:28px;font-weight:700;letter-spacing:-.6px;color:#F3F8FD;line-height:1.15;}
+.ph-s{font-size:13px;color:var(--muted);margin-top:6px;}
+.ph-r{text-align:right;}
+.feed{font-size:10px;font-weight:700;letter-spacing:.9px;color:var(--green);background:#0F2A27;border:1px solid #1B4B41;border-radius:7px;padding:6px 11px;}
+.ph-d{font-size:12px;color:#B7C5D5;margin-left:14px;}
+.ph-n{font-size:10px;color:var(--dim);margin-top:8px;}
+
+/* kpi + cards */
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:15px 18px;min-height:112px;box-sizing:border-box;margin-bottom:1rem;}
+.kpi-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#A6B7CB;}
+.kpi-v{font-size:34px;font-weight:700;letter-spacing:-.8px;color:#F4F8FC;margin-top:8px;line-height:1.1;}
+.kpi-s{font-size:11px;margin-top:7px;}
+[class*="st-key-card_"]{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px 20px;gap:.85rem!important;}
+.ch{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);margin:-2px -20px 16px;padding:0 20px 14px;}
+.ch-t{font-size:15px;font-weight:600;color:#EAF2FB;}
+.ch-s{font-size:11px;color:var(--muted);margin-top:3px;}
+.ch-r{font-size:11px;color:var(--muted);}
+.lbl{font-size:10px;letter-spacing:1.2px;color:var(--dim);font-weight:600;margin:6px 0 2px;}
+.note{background:#0E2230;border-left:3px solid var(--cyan);border-radius:8px;padding:11px 14px;color:#B3C5D8;font-size:12px;line-height:1.6;}
+.why{background:#0E2530;border-left:3px solid var(--cyan);border-radius:9px;padding:12px 14px;font-size:12px;line-height:1.6;color:#B9D4DE;}
+.why b{display:block;color:#6FD8EE;font-size:13px;margin-bottom:5px;}
+
+/* widgets */
+[data-testid="stMain"] .stButton>button,[data-testid="stMain"] .stDownloadButton>button{background:#12303F;color:#BDEEFF;border:1px solid #23576B;border-radius:9px;font-weight:600;min-height:40px;width:100%;}
+[data-testid="stMain"] .stButton>button:hover,[data-testid="stMain"] .stDownloadButton>button:hover{background:#18405A;border-color:var(--cyan);color:#fff;}
+[data-testid="stMain"] .stButton>button p,[data-testid="stMain"] .stDownloadButton>button p{color:inherit!important;}
+[class*="st-key-btn_run"] button{background:var(--cyan)!important;color:#06222C!important;border:0!important;min-height:44px;}
+[class*="st-key-btn_run"] button:hover{background:#6FD8EE!important;}
+div[data-baseweb="select"]>div,div[data-baseweb="input"],div[data-baseweb="base-input"],[data-testid="stTextInputRootElement"],
+[data-testid="stSelectbox"] div[data-baseweb="select"]>div,[data-testid="stTextInput"] input{background:#0C1627!important;background-color:#0C1627!important;border-color:var(--line)!important;border-radius:9px!important;color:var(--text)!important;}
+[data-testid="stTextInput"] input::placeholder{color:#5E7390!important;}
+[data-testid="stSelectbox"] [data-baseweb="select"] div{background-color:transparent!important;}
+[data-testid="stSelectbox"] [data-baseweb="select"]>div{background-color:#0C1627!important;border:1px solid var(--line)!important;min-height:40px;}
+[data-testid="stSelectbox"] [data-baseweb="select"] svg{fill:#7F93AA!important;}
+[data-testid="stSlider"] [role="slider"]{background-color:#4CC9E0!important;box-shadow:none!important;}
+div[data-baseweb="select"] *,div[data-baseweb="input"] input{color:#D6E2F0!important;font-size:13px;}
+div[data-baseweb="popover"] ul,div[data-baseweb="popover"] [role="listbox"]{background:#0F1A2C!important;}
+.stSelectbox label,.stSlider label,.stTextInput label{color:#9DB0C6!important;font-size:12px;}
+[data-testid="stSliderThumbValue"],[data-testid="stSliderTickBarMin"],[data-testid="stSliderTickBarMax"]{color:var(--cyan);font-size:12px;}
+[data-testid="stButtonGroup"]{gap:.25rem;}
+[data-testid="stButtonGroup"] button{background:transparent;border:1px solid transparent;color:#8FA3BA;border-radius:8px;font-weight:500;font-size:12px;min-height:34px;padding:0 18px;}
+[data-testid="stButtonGroup"] button:hover{background:#111F33;color:#E7EFF9;}
+[data-testid="stButtonGroup"] button[aria-checked="true"],[data-testid="stButtonGroup"] button[aria-pressed="true"],
+[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"],
+[data-testid="stButtonGroup"] button[kind="segmented_controlActive"]{background:#12303F;color:#7EE0F5;border-color:#1F5568;font-weight:600;}
+:is(.st-key-ov_mode,.st-key-im_mode,.st-key-tr_win,.st-key-scn_preset) button{background:transparent!important;border:1px solid transparent!important;color:#8FA3BA!important;border-radius:8px!important;font-weight:500;font-size:12px;min-height:34px;padding:0 18px;box-shadow:none!important;}
+:is(.st-key-ov_mode,.st-key-im_mode,.st-key-tr_win,.st-key-scn_preset) button p{color:inherit!important;}
+:is(.st-key-ov_mode,.st-key-im_mode,.st-key-tr_win,.st-key-scn_preset) button:hover{background:#111F33!important;color:#E7EFF9!important;}
+:is(.st-key-ov_mode,.st-key-im_mode,.st-key-tr_win,.st-key-scn_preset) button[aria-checked="true"],
+:is(.st-key-ov_mode,.st-key-im_mode,.st-key-tr_win,.st-key-scn_preset) button[aria-pressed="true"],
+:is(.st-key-ov_mode,.st-key-im_mode,.st-key-tr_win,.st-key-scn_preset) button[data-testid$="Active"],
+:is(.st-key-ov_mode,.st-key-im_mode,.st-key-tr_win,.st-key-scn_preset) button[kind$="Active"]{background:#12303F!important;color:#7EE0F5!important;border-color:#1F5568!important;font-weight:600;}
+[data-testid="stDataFrame"],[data-testid="stTable"]{border:1px solid var(--line);border-radius:10px;overflow:hidden;}
+[class*="st-key-card_"] iframe{border-radius:10px;border:1px solid var(--line);background:#0B1424;}
+[data-testid="stAlert"]{background:#0E2230;border:1px solid var(--line);border-radius:10px;}
+
+/* html tables / lists */
+[data-testid="stMarkdownContainer"] table.tbl{width:100%;border-collapse:separate!important;border-spacing:0;border:0!important;font-size:12.5px;margin:0;}
+[data-testid="stMarkdownContainer"] table.tbl tr{background:transparent!important;}
+[data-testid="stMarkdownContainer"] table.tbl th,[data-testid="stMarkdownContainer"] table.tbl td{border:0!important;background:transparent!important;text-align:left;}
+[data-testid="stMarkdownContainer"] table.tbl th{font-size:9px;letter-spacing:1.1px;color:var(--dim);font-weight:600;padding:0 12px 10px 0!important;}
+[data-testid="stMarkdownContainer"] table.tbl td{padding:14px 12px 14px 0!important;border-top:1px solid var(--line)!important;color:#D6E2F0;vertical-align:middle;}
+[data-testid="stMarkdownContainer"] table.tbl tr:hover td{background:rgba(76,201,224,.04)!important;}
+.tbl .rk{color:var(--dim);width:38px;font-variant-numeric:tabular-nums;}
+.tbl .nm{font-weight:600;color:#EAF2FB;}
+.tbl small{display:block;color:var(--dim);font-size:10.5px;margin-top:3px;}
+.bar{height:4px;background:#1A2A41;border-radius:4px;width:96px;margin-top:6px;}
+.bar i{display:block;height:4px;border-radius:4px;}
+.al{display:flex;gap:11px;padding:11px 0;border-top:1px solid var(--line);}
+.al:first-child{border-top:0;padding-top:2px;}
+.al .d{width:6px;height:6px;border-radius:50%;margin-top:6px;flex:none;}
+.al .p{font-size:9px;font-weight:700;letter-spacing:.8px;}
+.al .t{font-size:13px;font-weight:600;color:#EAF2FB;margin-top:2px;}
+.al .s{font-size:11px;color:var(--muted);margin-top:2px;}
+.tag{display:inline-block;padding:5px 11px;border-radius:6px;font-size:10px;font-weight:600;letter-spacing:.6px;background:#142239;color:#9DB4CF;margin-right:6px;}
+.sbox{border-radius:10px;padding:12px 14px;margin:8px 0;}
+.sbox b{display:block;font-size:14px;}
+.sbox span{font-size:12px;opacity:.75;}
+.sc{background:#0B1422;border:1px solid var(--line);border-radius:10px;padding:12px 14px;}
+.sc small{font-size:12px;color:var(--muted);}
+.sc .n{font-size:30px;font-weight:700;margin-top:4px;line-height:1.1;}
+.sc .n em{font-style:normal;font-size:12px;color:var(--dim);font-weight:500;margin-left:5px;}
+.kv{display:flex;justify-content:space-between;gap:14px;padding:6px 0;font-size:12px;}
+.kv span:first-child{color:var(--muted);}
+.kv span:last-child{color:#E7EFF9;text-align:right;}
+.wx{display:flex;justify-content:space-between;align-items:center;}
+.wx .t{font-size:46px;font-weight:600;letter-spacing:-1.5px;color:#F4F8FC;line-height:1;}
+.wx .c{font-size:13px;color:#B7C5D5;margin-top:6px;}
+.leg{display:flex;gap:16px;font-size:11px;color:var(--muted);margin-top:2px;}
+.leg i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;}
 </style>
 """, unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------
+# HELPERS
+# ---------------------------------------------------------------------
+def H(s):
+    """Collapse HTML to one line so Markdown never treats indentation as a code block."""
+    return "".join(line.strip() for line in s.strip().splitlines())
+
+
+def esc(x):
+    return html.escape(str(x))
+
+
+def rgba(hex_color, a):
+    h = hex_color.lstrip("#")
+    return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{a})"
+
+
+def show_df(df, **kw):
+    try:
+        st.dataframe(df, width="stretch", hide_index=True, **kw)
+    except Exception:
+        st.dataframe(df, use_container_width=True, hide_index=True, **kw)
+
+
+def card(key, title, sub="", right=""):
+    box = st.container(key=f"card_{key}")
+    sub_html = f'<div class="ch-s">{sub}</div>' if sub else ""
+    box.markdown(H(f'<div class="ch"><div><div class="ch-t">{title}</div>{sub_html}</div>'
+                   f'<div class="ch-r">{right}</div></div>'), unsafe_allow_html=True)
+    return box
+
+
+def kpi(label, value, sub, color, icon):
+    return H(f'''<div class="kpi"><div class="kpi-top"><span>{label}</span>{svg(icon, 17, color)}</div>
+    <div class="kpi-v">{value}</div><div class="kpi-s" style="color:{color}">● {sub}</div></div>''')
+
+
+def kpi_row(items):
+    for col, (label, value, sub, color, icon) in zip(st.columns(len(items), gap="small"), items):
+        col.markdown(kpi(label, value, sub, color, icon), unsafe_allow_html=True)
+
+
+def page_header(title, sub):
+    now = datetime.now(JM_TZ)
+    st.markdown(H(f'''<div class="ph"><div><div class="ph-t">{title}</div><div class="ph-s">{sub}</div></div>
+    <div class="ph-r"><div><span class="feed">● RESEARCH BUILD</span><span class="ph-d">{now:%d %b %Y} · {now:%H:%M} EST</span></div>
+    <div class="ph-n">Research data · verify source data before operational use</div></div></div>'''), unsafe_allow_html=True)
+
+
+def note(text):
+    st.markdown(f'<div class="note">{text}</div>', unsafe_allow_html=True)
+
+
+def pick(df, candidates):
+    for c in candidates:
+        if c in df.columns:
+            return c
+    return None
+
+
+def score_color(s):
+    return "#F07178" if s >= 75 else "#E9B44C" if s >= 50 else "#4CC9E0"
+
 
 # ---------------------------------------------------------------------
 # DATA
@@ -92,10 +304,12 @@ def load_ares_data():
     indicators = get_latest_facility_indicators(environmental)
     exposure = assess_facility_exposure()
     vulnerability = assess_infrastructure_vulnerability()
-    return facilities, integrated, alerts, environmental, indicators, exposure, vulnerability
+    return facilities, integrated, alerts, environmental, indicators, exposure, vulnerability, datetime.now(JM_TZ)
+
 
 try:
-    facilities, integrated, alerts, environmental, indicators, exposure, vulnerability = load_ares_data()
+    (facilities, integrated, alerts, environmental, indicators,
+     exposure, vulnerability, loaded_at) = load_ares_data()
 except Exception as exc:
     st.error(f"ARES could not load its data modules: {exc}")
     st.exception(exc)
@@ -103,535 +317,584 @@ except Exception as exc:
 
 total = len(facilities)
 operational = int((facilities["operational_status"] == "Operational").sum())
-disrupted = int(facilities["operational_status"].isin(["Degraded", "Offline"]).sum())
+degraded = int((facilities["operational_status"] == "Degraded").sum())
+offline = int((facilities["operational_status"] == "Offline").sum())
+disrupted = degraded + offline
 unknown = int((facilities["operational_status"] == "Unknown").sum())
 elevated = int(integrated["combined_exposure"].isin(["Elevated", "High", "Very High"]).sum()) if "combined_exposure" in integrated else 0
+high_exp = int(integrated["combined_exposure"].isin(["High", "Very High"]).sum()) if "combined_exposure" in integrated else 0
 unverified = int((facilities["coordinate_confidence"] == "Unverified").sum()) if "coordinate_confidence" in facilities else 0
+n_parishes = int(facilities["parish"].nunique()) if "parish" in facilities else 0
 
-PAGES = ["Overview","Intelligence Map","Weather","Infrastructure","Risk Assessment","Simulation Centre","Alerts","Reports"]
-ICONS = ["⌂","◎","◌","▦","◇","⌁","△","▤"]
-if "ares_page" not in st.session_state:
-    st.session_state.ares_page = "Overview"
+# facility table enriched with exposure results
+fac = facilities.copy()
+if isinstance(exposure, pd.DataFrame) and not exposure.empty and "facility_id" in exposure:
+    keep = [c for c in ["combined_exposure", "combined_exposure_score", "main_exposure_driver", "exposure_rank"]
+            if c in exposure.columns and c not in fac.columns]
+    if keep:
+        fac = fac.merge(exposure[["facility_id"] + keep].drop_duplicates("facility_id"), on="facility_id", how="left")
+if "combined_exposure_score" in fac:
+    raw = pd.to_numeric(fac["combined_exposure_score"], errors="coerce")
+    fac["score100"] = raw * (100 if raw.max() <= 1 else 1)
+else:
+    fac["score100"] = float("nan")
+
+# environmental observations
+env = environmental.copy() if isinstance(environmental, pd.DataFrame) else pd.DataFrame()
+if not env.empty and "date" in env:
+    env["date"] = pd.to_datetime(env["date"], errors="coerce")
+rain_latest = {}
+if not env.empty and {"facility_id", "precipitation_mm_day"}.issubset(env.columns):
+    rain_latest = env.sort_values("date").groupby("facility_id")["precipitation_mm_day"].last().to_dict()
+
+expl_cols = [c for c in integrated.columns if any(k in c.lower() for k in ("explanation", "reason", "rationale", "summary"))]
+ranked_ids = list(fac.sort_values("score100", ascending=False)["facility_id"]) if total else []
+_top = fac.sort_values("score100", ascending=False).head(1)
+priority_id = _top["facility_id"].iloc[0] if len(_top) and pd.notna(_top["score100"].iloc[0]) else None
+
+# session state
+st.session_state.setdefault("ares_page", "Overview")
+st.session_state.setdefault("sim_rain", 20)
+st.session_state.setdefault("sim_wind", 70)
+
+
+def set_page(name):
+    st.session_state.ares_page = name
+
+
+def apply_preset():
+    preset = st.session_state.get("scn_preset")
+    if preset == "Moderate":
+        st.session_state.ov_rain, st.session_state.ov_wind = 10, 45
+    elif preset == "Severe":
+        st.session_state.ov_rain, st.session_state.ov_wind = 20, 70
+
+
+def open_simulation():
+    st.session_state.sim_rain = st.session_state.ov_rain
+    st.session_state.sim_wind = st.session_state.ov_wind
+    st.session_state.sm_rain = st.session_state.ov_rain
+    st.session_state.sm_wind = st.session_state.ov_wind
+    st.session_state.ares_page = "Simulation Centre"
+
 
 # ---------------------------------------------------------------------
-# NAVIGATION + APP FRAME
+# SIDEBAR
 # ---------------------------------------------------------------------
-nav, main = st.columns([0.205,0.795], gap="medium")
+n_alerts = len(alerts)
+badge = f"{n_alerts:02d}" if n_alerts < 100 else "99+"
+st.markdown(f"""<style>
+[data-testid="stSidebar"] [class*="st-key-nav_Alerts"] button::after{{content:"{badge}";position:absolute;right:12px;top:50%;
+transform:translateY(-50%);background:#3A2418;color:#F0914A;border:1px solid #5A3A22;border-radius:6px;font-size:10px;font-weight:700;padding:2px 7px;}}
+</style>""", unsafe_allow_html=True)
 
-with nav:
-    with st.container():
-        st.markdown('<div class="nav-anchor">ARES / NATIONAL INTELLIGENCE</div>', unsafe_allow_html=True)
-        st.markdown('<div class="brand">ARES<b>.</b></div><div class="eyebrow">ATMOSPHERIC RISK & EMERGENCY SYSTEM</div>', unsafe_allow_html=True)
-        st.markdown('<div class="nav-label">COMMAND CENTRE</div>', unsafe_allow_html=True)
-
-        for name, icon in zip(PAGES, ICONS):
-            label = f"{icon}   {name}"
-            if st.button(label, key=f"nav_{name}", use_container_width=True):
-                st.session_state.ares_page = name
-                st.rerun()
-
-        st.markdown("---", unsafe_allow_html=True)
-        st.markdown('<div class="pill">● RESEARCH BUILD</div><p style="margin-top:10px">ARES Research Build v0.1<br>Jamaica · Evidence-led prototype</p>', unsafe_allow_html=True)
-        st.markdown('<div class="eyebrow" style="margin-top:35px">SYSTEM STATUS</div><div style="font-size:11px;color:#36C98A;margin-top:6px">● DATA MODULES LOADED</div>', unsafe_allow_html=True)
+with st.sidebar:
+    st.markdown(H(f'''<div class="logo">{svg("target", 30, "#4CC9E0", 1.6)}<div><div class="logo-t">ARES</div>
+    <div class="logo-s">INTELLIGENCE</div></div></div><div class="nav-label">COMMAND CENTRE</div>'''), unsafe_allow_html=True)
+    for name, icon in zip(PAGES, NAV_ICONS):
+        kind = "primary" if st.session_state.ares_page == name else "secondary"
+        try:
+            st.button(name, key=f"nav_{name}", icon=icon, type=kind, on_click=set_page, args=(name,))
+        except TypeError:  # very old Streamlit without button icons
+            st.button(name, key=f"nav_{name}", type=kind, on_click=set_page, args=(name,))
+    st.markdown('<div style="height:4vh"></div>', unsafe_allow_html=True)
+    st.markdown(H(f'''<div class="side-card"><div class="a">● DATA MODULES LOADED</div>
+    <div class="b">Last sync {loaded_at:%H:%M:%S} EST</div><div class="c">Research build v0.1</div></div>
+    <div class="side-help">{svg("help", 17)}Help &amp; documentation</div>
+    <div class="side-tag">Atmospheric Risk &amp;<br>Emergency System</div>'''), unsafe_allow_html=True)
 
 page = st.session_state.ares_page
 
-with main:
-    st.markdown("""
-    <div class="ares-top">
-      <div><div class="brand">ARES<b>.</b> INTELLIGENCE</div>
-      <div class="eyebrow">NATIONAL ENVIRONMENTAL & INFRASTRUCTURE MONITORING</div></div>
-      <div><div class="top-status">● ASSESSMENT SYSTEM LOADED</div>
-      <div class="top-meta">JAMAICA · RESEARCH ENVIRONMENT</div></div>
+# ---------------------------------------------------------------------
+# TOP BAR
+# ---------------------------------------------------------------------
+st.markdown(H(f'''<div class="topbar"><div class="tb-l"><div><div class="tb-k">WORKSPACE</div>
+<div class="tb-v">National operations</div></div><span class="env-pill">RESEARCH ENVIRONMENT</span></div>
+<div class="tb-r"><div class="chip">{FLAG}Jamaica <span style="color:#5E7390">⌄</span></div>
+<div class="search">{svg("search", 15)}Search intelligence…<kbd>⌘ K</kbd></div>
+<div class="bell">{svg("bell", 20)}<i></i></div>
+<div class="user">{svg("user", 22)}<div><b>Duty analyst</b><small>Research team</small></div></div></div></div>'''),
+            unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------
+# MAP
+# ---------------------------------------------------------------------
+def marker_color(r, mode):
+    if mode == "Weather":
+        v = rain_latest.get(r.get("facility_id"))
+        if v is None or pd.isna(v):
+            return GREY
+        return next(col for lim, col, _ in RAIN_BINS if v < lim)
+    if mode == "Predictive Risk":
+        return RISK_COLOR.get(str(r.get("combined_exposure")), GREY)
+    return STATUS_COLOR.get(str(r.get("operational_status")), GREY)
+
+
+def legend_html(mode):
+    if mode == "Weather":
+        title, items = "Latest daily rainfall (NASA POWER)", [(c, l) for _, c, l in RAIN_BINS] + [(GREY, "No data")]
+    elif mode == "Predictive Risk":
+        title, items = "Exposure screening · not a forecast", list(RISK_COLOR.items())
+        items = [(c, l) for l, c in items] + [(GREY, "Unscored")]
+    else:
+        title, items = "Reported status", [(c, l) for l, c in STATUS_COLOR.items()]
+    rows = "".join(f'<div style="margin-top:4px"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;'
+                   f'background:{c};margin-right:7px"></span>{l}</div>' for c, l in items)
+    return (f'<div style="position:fixed;bottom:16px;left:14px;z-index:9999;background:rgba(10,18,32,.9);border:1px solid #20334B;'
+            f'border-radius:9px;padding:9px 12px;font:11px Inter,Arial,sans-serif;color:#B7C5D5">'
+            f'<div style="font-size:9px;letter-spacing:1px;color:#7388A0;font-weight:600">{title.upper()}</div>{rows}</div>')
+
+
+def build_map(df, mode, big=False):
+    m = folium.Map(location=[18.1096, -77.2975], zoom_start=8, tiles=None, control_scale=True, max_zoom=16)
+    css = ".leaflet-container{background:#0B1424!important}"
+    if BASEMAP == "osm_dark":
+        css += ".leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.85) contrast(.9) saturate(.5)}"
+        folium.TileLayer(tiles="https://tile.openstreetmap.org/{z}/{x}/{y}.png", attr="© OpenStreetMap contributors",
+                         max_zoom=16, name="basemap").add_to(m)
+    else:
+        folium.TileLayer(tiles=ESRI.format(layer="World_Dark_Gray_Base"), attr=ESRI_ATTR, max_zoom=16, name="basemap").add_to(m)
+        folium.TileLayer(tiles=ESRI.format(layer="World_Dark_Gray_Reference"), attr=ESRI_ATTR, max_zoom=16,
+                         name="labels").add_to(m)
+    m.get_root().header.add_child(folium.Element(f"<style>{css}</style>"))
+    if os.path.exists(PARISH_GEOJSON):
+        try:
+            with open(PARISH_GEOJSON, encoding="utf-8") as fh:
+                folium.GeoJson(json.load(fh), style_function=lambda f: {
+                    "fillColor": "#1B3A4D", "color": "#3A5870", "weight": 1, "fillOpacity": .35}).add_to(m)
+        except Exception:
+            pass
+    for _, r in df.iterrows():
+        if pd.isna(r.get("latitude")) or pd.isna(r.get("longitude")):
+            continue
+        color = marker_color(r, mode)
+        loc = [r["latitude"], r["longitude"]]
+        popup = (f"<b>{esc(r.get('facility_name'))}</b><br>{esc(r.get('sector'))} · {esc(r.get('parish'))}<br>"
+                 f"Status: {esc(r.get('operational_status'))}<br><i>Candidate record; verification pending.</i>")
+        folium.CircleMarker(loc, radius=13, color=color, weight=0, fill=True, fill_color=color, fill_opacity=.16).add_to(m)
+        if priority_id is not None and r.get("facility_id") == priority_id:
+            folium.CircleMarker(loc, radius=15, color="#E9B44C", weight=1.6, fill=False).add_to(m)
+        folium.CircleMarker(loc, radius=6 if big else 5.5, color="#0B1424", weight=1.2, fill=True, fill_color=color,
+                            fill_opacity=1, tooltip=str(r.get("facility_name")),
+                            popup=folium.Popup(popup, max_width=280)).add_to(m)
+    pts = df.dropna(subset=["latitude", "longitude"]) if {"latitude", "longitude"}.issubset(df.columns) else df.iloc[0:0]
+    if len(pts):
+        m.fit_bounds([[pts["latitude"].min(), pts["longitude"].min()], [pts["latitude"].max(), pts["longitude"].max()]],
+                     padding=(30, 30), max_zoom=11)
+    m.get_root().html.add_child(folium.Element(legend_html(mode)))
+    return m
+
+
+def map_controls(prefix):
+    mode = st.segmented_control("Intelligence layer", MODES, default="All Intelligence",
+                                key=f"{prefix}_mode", label_visibility="collapsed") or "All Intelligence"
+    c1, c2, c3 = st.columns([2.2, 1.2, 1.2], gap="small")
+    q = c1.text_input("Find a facility or town", placeholder="Find a facility, parish or ID", key=f"{prefix}_q",
+                      label_visibility="collapsed")
+    parishes = ["All parishes"] + sorted(fac["parish"].dropna().astype(str).unique()) if "parish" in fac else ["All parishes"]
+    par = c2.selectbox("Parish", parishes, key=f"{prefix}_par", label_visibility="collapsed")
+    sec = c3.selectbox("Sector", ["All sectors", "Electricity", "Water", "Telecommunications"],
+                       key=f"{prefix}_sec", label_visibility="collapsed")
+    df = fac
+    if par != "All parishes":
+        df = df[df["parish"].astype(str) == par]
+    if sec != "All sectors":
+        df = df[df["sector"] == sec]
+    if q:
+        df = df[df.astype(str).apply(lambda s: s.str.contains(q, case=False, na=False)).any(axis=1)]
+    return mode, df
+
+
+# ---------------------------------------------------------------------
+# OVERVIEW COMPONENTS
+# ---------------------------------------------------------------------
+def facility_panel_html(fid):
+    r = fac[fac["facility_id"] == fid].iloc[0]
+    status = str(r.get("operational_status", "Unknown"))
+    col = STATUS_COLOR.get(status, GREY)
+    blurb = {"Operational": "Reported operational", "Degraded": "Degraded capacity reported",
+             "Offline": "Reported offline", "Unknown": "Status unknown · not assumed to be an outage"}.get(status, "")
+    score = r.get("score100")
+    has_score = pd.notna(score)
+    sc_txt = f"{score:.0f}" if has_score else "—"
+    sc_col = score_color(score) if has_score else GREY
+    level = r.get("combined_exposure")
+    level = str(level) if pd.notna(level) else "Not assessed"
+    lv_col = RISK_COLOR.get(level, GREY)
+
+    why = None
+    row = integrated[integrated["facility_id"] == fid] if "facility_id" in integrated else pd.DataFrame()
+    if not row.empty:
+        for c in expl_cols:
+            v = row.iloc[0][c]
+            if pd.notna(v) and str(v).strip():
+                why = str(v)[:360]
+                break
+    if why is None:
+        driver = r.get("main_exposure_driver")
+        why = (f"Main exposure driver: {driver}. " if pd.notna(driver) else "") + \
+              "Environmental exposure is not evidence of damage or outage."
+
+    facts = [("Main driver", r.get("main_exposure_driver")), ("Parish", r.get("parish")), ("Sector", r.get("sector")),
+             ("Coordinates", r.get("coordinate_confidence"))]
+    if not row.empty and "integrated_assessment_status" in row:
+        facts.append(("Assessment", row.iloc[0]["integrated_assessment_status"]))
+    kvs = "".join(f'<div class="kv"><span>{k}</span><span>{esc(v)}</span></div>' for k, v in facts if pd.notna(v))
+
+    return H(f'''<div class="lbl">ASSET / {esc(fid)}</div>
+    <div style="font-size:21px;font-weight:700;color:#F3F8FD;line-height:1.25">{esc(r.get("facility_name"))}</div>
+    <div style="font-size:13px;color:#8093AA;margin:6px 0 10px">{esc(r.get("parish"))}, Jamaica</div>
+    <span class="tag">{esc(str(r.get("sector")).upper())}</span>
+    <div class="sbox" style="background:{rgba(col, .13)};border:1px solid {rgba(col, .25)};color:{col}"><b>● {esc(status)}</b><span>{blurb}</span></div>
+    <div class="lbl">ENVIRONMENTAL EXPOSURE</div>
+    <div style="display:flex;gap:10px">
+      <div class="sc" style="flex:1"><small>Exposure score</small><div class="n" style="color:{sc_col}">{sc_txt}<em>/ 100</em></div>
+        <div class="bar" style="width:100%;margin-top:9px"><i style="width:{min(max(score, 0), 100) if has_score else 0}%;background:{sc_col}"></i></div></div>
+      <div class="sc" style="flex:1"><small>Exposure level</small><div class="n" style="color:{lv_col};font-size:21px;padding-top:8px">{esc(level)}</div></div>
     </div>
-    """, unsafe_allow_html=True)
+    <div class="why" style="margin-top:12px"><b>✦ Why this facility was flagged</b>{esc(why)}</div>
+    <div class="lbl" style="margin-top:14px">CONTRIBUTING FACTORS</div>{kvs}
+    <div style="font-size:10px;color:#5E7390;margin-top:10px">Advisory only · analyst review required</div>''')
 
-    # -----------------------------------------------------------------
-    # OVERVIEW
-    # -----------------------------------------------------------------
-    if page == "Overview":
-        st.markdown('<div class="section-kicker">WORKSPACE / NATIONAL OPERATIONS</div>', unsafe_allow_html=True)
-        st.title("National Intelligence Overview")
-        st.markdown('<div class="page-sub">Environmental awareness. Infrastructure resilience. National situational intelligence.</div>', unsafe_allow_html=True)
 
-        metrics = [
-            ("MONITORED FACILITIES",total,"Candidate inventory records","#48C8E8"),
-            ("OPERATIONAL",operational,"Reported operational status","#36C98A"),
-            ("DISRUPTED",disrupted,"Degraded or offline records","#E9B44C"),
-            ("ELEVATED EXPOSURE",elevated,"Elevated or higher environmental exposure","#F16C72"),
-            ("ACTIVE ALERTS",len(alerts),"Environmental and evidence advisories","#4387F5"),
-        ]
+def weather_card_body():
+    if env.empty or "facility_id" not in env:
+        note("No environmental observations are stored yet.")
+        return
+    envf = env.merge(facilities[["facility_id", "parish"]], on="facility_id", how="left")
+    options = sorted(envf["parish"].dropna().astype(str).unique())
+    if not options:
+        note("No parish-linked observations available.")
+        return
+    parish = st.selectbox("Parish", options, key="wx_parish", label_visibility="collapsed")
+    sub = envf[envf["parish"].astype(str) == parish]
+    day = sub["date"].max()
+    latest = sub[sub["date"] == day]
 
-        cols = st.columns(5)
-        for col,(label,value,desc,color) in zip(cols,metrics):
-            with col:
-                st.markdown(
-                    f'<div class="metric"><div class="k">{label}</div><div class="v">{value}</div><div class="d">{desc}</div><div style="height:3px;width:32px;background:{color};border-radius:3px;margin-top:11px"></div></div>',
-                    unsafe_allow_html=True
-                )
+    def avg(c, mult=1.0):
+        return latest[c].mean() * mult if c in latest and latest[c].notna().any() else float("nan")
 
-        st.write("")
-        left,right = st.columns([1.85,1],gap="medium")
+    t, rain, wind, hum = avg("temperature_c"), avg("precipitation_mm_day"), avg("wind_speed_m_s", 3.6), avg("relative_humidity_percent")
+    f = lambda v, u, d=0: "—" if pd.isna(v) else f"{v:.{d}f}{u}"
+    if pd.isna(rain):
+        cond, ico = "Rainfall not reported", "⛅"
+    elif rain < 0.5:
+        cond, ico = "Dry day", "☀️"
+    elif rain < 5:
+        cond, ico = "Light rainfall", "🌦️"
+    elif rain < 25:
+        cond, ico = "Moderate rainfall", "🌧️"
+    else:
+        cond, ico = "Heavy rainfall", "⛈️"
+    st.markdown(H(f'''<div class="wx"><div><div class="t">{f(t, "°")}</div><div class="c">{cond}</div></div>
+    <div style="font-size:46px">{ico}</div></div>
+    <div style="border-top:1px solid #1A2A41;margin-top:12px;padding-top:8px">
+    <div class="kv"><span>Rainfall (daily)</span><span style="color:#4CC9E0;font-weight:700;font-size:15px">{f(rain, " mm", 1)}</span></div>
+    <div class="kv"><span>Wind</span><span style="font-weight:700;font-size:15px">{f(wind, " km/h")}</span></div>
+    <div class="kv"><span>Humidity</span><span>{f(hum, "%")}</span></div></div>
+    <div style="font-size:10px;color:#5E7390;margin-top:6px">NASA POWER gridded estimate · {day:%d %b %Y} · not a live sensor reading</div>'''),
+                unsafe_allow_html=True)
 
-        with left:
-            st.markdown('<div class="panel"><div class="panel-title">NATIONAL INTELLIGENCE MAP</div><div class="panel-sub">Jamaica · candidate critical infrastructure locations</div></div>',unsafe_allow_html=True)
 
-            map_mode = st.segmented_control(
-                "Map intelligence layer",
-                ["All Intelligence","Weather","Operations","Predictive Risk"],
-                default="All Intelligence",
-                key="overview_map_mode"
-            )
+def trends_body(window):
+    if env.empty or "date" not in env:
+        note("No environmental observations are stored yet.")
+        return
+    agg = {}
+    if "precipitation_mm_day" in env:
+        agg["rain"] = ("precipitation_mm_day", "mean")
+    if "wind_speed_m_s" in env:
+        agg["wind"] = ("wind_speed_m_s", "mean")
+    if not agg:
+        note("No rainfall or wind columns available.")
+        return
+    full = env.dropna(subset=["date"]).groupby("date").agg(**agg).reset_index().sort_values("date")
+    if "wind" in full:
+        full["wind"] = full["wind"] * 3.6
+    n = {"7d": 7, "30d": 30, "90d": 90}[window]
+    d = full.tail(n)
+    layers = []
+    base = alt.Chart(d).encode(x=alt.X("date:T", axis=alt.Axis(title=None, labelColor="#7F93AA", grid=False, domain=False, tickColor="#1A2A41", format="%d %b")))
+    if "rain" in d:
+        layers.append(base.mark_bar(color="#2C6E92", opacity=.8, cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
+            y=alt.Y("rain:Q", axis=alt.Axis(title=None, labelColor="#7F93AA", gridColor="#16253A", domain=False, tickColor="#1A2A41")),
+            tooltip=[alt.Tooltip("date:T", format="%d %b %Y"), alt.Tooltip("rain:Q", title="Rainfall mm/day", format=".1f")]))
+    if "wind" in d:
+        layers.append(base.mark_line(color="#B79CF0", strokeWidth=2.2, interpolate="monotone", point=alt.OverlayMarkDef(color="#B79CF0", size=22)).encode(
+            y=alt.Y("wind:Q", axis=alt.Axis(title=None, labelColor="#7F93AA", orient="right", grid=False, domain=False, tickColor="#1A2A41")),
+            tooltip=[alt.Tooltip("date:T", format="%d %b %Y"), alt.Tooltip("wind:Q", title="Wind km/h", format=".1f")]))
+    chart = alt.layer(*layers).resolve_scale(y="independent").properties(height=215, background="transparent").configure_view(stroke=None)
+    st.altair_chart(chart, use_container_width=True)
+    st.markdown('<div class="leg"><span><i style="background:#2C6E92"></i>Rainfall (mm/day)</span>'
+                '<span><i style="background:#B79CF0"></i>Wind (km/h)</span></div>', unsafe_allow_html=True)
+    if "rain" in full and len(full) >= 2 * n:
+        cur, prev = full["rain"].tail(n).mean(), full["rain"].iloc[-2 * n:-n].mean()
+        if prev and prev > 0:
+            pct = (cur / prev - 1) * 100
+            arrow, word = ("↗", "above") if pct >= 0 else ("↘", "below")
+            st.caption(f"{arrow} Mean rainfall is {abs(pct):.0f}% {word} the previous {n}-day period")
 
-            sector = st.selectbox(
-                "Sector filter",
-                ["All","Electricity","Water","Telecommunications"],
-                key="overview_sector"
-            )
 
-            map_df = facilities if sector=="All" else facilities[facilities.sector==sector]
+def priority_html(limit=6):
+    pr = fac.dropna(subset=["score100"]).sort_values("score100", ascending=False).head(limit)
+    if pr.empty:
+        return '<div class="note">No exposure assessments are available.</div>'
+    rows = ""
+    for i, (_, r) in enumerate(pr.iterrows(), 1):
+        sc = r["score100"]
+        c = STATUS_COLOR.get(str(r.get("operational_status")), GREY)
+        rows += (f'<tr><td class="rk">{i:02d}</td><td><span class="nm">{esc(r.get("facility_name"))}</span>'
+                 f'<small>{esc(r.get("sector"))} · {esc(r.get("parish"))}</small></td>'
+                 f'<td style="color:{c}">● {esc(r.get("operational_status"))}</td>'
+                 f'<td><b style="color:{score_color(sc)};font-size:14px">{sc:.0f}</b>'
+                 f'<div class="bar"><i style="width:{min(sc, 100)}%;background:{score_color(sc)}"></i></div></td></tr>')
+    return H(f'<table class="tbl"><tr><th>RANK</th><th>FACILITY</th><th>STATUS</th><th>EXPOSURE</th></tr>{rows}</table>')
 
-            m = folium.Map(
-                location=[18.1096,-77.2975],
-                zoom_start=8,
-                tiles="CartoDB dark_matter",
-                control_scale=True
-            )
 
-            palette = {
-                "Operational":"#36C98A",
-                "Degraded":"#E9B44C",
-                "Offline":"#F16C72",
-                "Unknown":"#8497AD"
-            }
+def alerts_html(limit=5):
+    if alerts.empty:
+        return '<div class="note">No alerts currently generated.</div>'
+    pcol = pick(alerts, ["priority", "severity", "level"])
+    tcol = pick(alerts, ["title", "alert_title", "headline", "alert_type", "type", "message", "summary"])
+    scol = pick(alerts, ["message", "description", "details", "facility_name", "parish", "facility_id"])
+    out = ""
+    for _, r in alerts.head(limit).iterrows():
+        p = str(r[pcol]) if pcol else "INFO"
+        lab = {"high": "HIGH", "critical": "CRIT", "medium": "MOD", "moderate": "MOD", "low": "LOW"}.get(p.lower(), p.upper()[:4])
+        col = "#F07178" if lab in ("HIGH", "CRIT") else "#E9B44C" if lab == "MOD" else "#4CC9E0"
+        title = str(r[tcol]) if tcol else "Advisory"
+        subt = str(r[scol]) if scol and scol != tcol else ""
+        out += (f'<div class="al"><div class="d" style="background:{col}"></div><div><div class="p" style="color:{col}">{esc(lab)}</div>'
+                f'<div class="t">{esc(title[:70])}</div><div class="s">{esc(subt[:90])}</div></div></div>')
+    return H(out)
 
-            for _,r in map_df.iterrows():
-                if pd.isna(r.latitude) or pd.isna(r.longitude):
-                    continue
 
-                status = str(r.operational_status)
-                color = palette.get(status,"#8497AD")
+# =====================================================================
+# PAGES
+# =====================================================================
+if page == "Overview":
+    page_header("National Intelligence Overview",
+                "Environmental awareness. Infrastructure resilience.")
+    avail = f"{operational / total * 100:.1f}% reported operational" if total else "No records"
+    hi_alerts = int(alerts["priority"].astype(str).str.lower().isin(["high", "critical"]).sum()) if "priority" in alerts else 0
+    kpi_row([
+        ("Monitored facilities", total, f"Across {n_parishes} parishes", "#4CC9E0", "building"),
+        ("Operational", operational, avail, "#35D399", "grid"),
+        ("Disrupted", disrupted, f"{degraded} degraded · {offline} offline", "#E9B44C", "warn"),
+        ("Elevated exposure", elevated, f"{high_exp} high or very high", "#E9B44C", "warn"),
+        ("Active alerts", f"{n_alerts:02d}", f"{hi_alerts} high · {n_alerts - hi_alerts} other", "#F07178", "bell"),
+    ])
 
-                popup = (
-                    f"<b>{html.escape(str(r.facility_name))}</b><br>"
-                    f"{html.escape(str(r.sector))} · "
-                    f"{html.escape(str(r.parish))}<br>"
-                    f"Status: {html.escape(status)}<br>"
-                    f"<i>Candidate record; verification pending.</i>"
-                )
+    left, right = st.columns([2.45, 1], gap="medium")
 
-                folium.CircleMarker(
-                    [r.latitude,r.longitude],
-                    radius=6,
-                    color=color,
-                    fill=True,
-                    fill_color=color,
-                    fill_opacity=.9,
-                    tooltip=str(r.facility_name),
-                    popup=folium.Popup(popup,max_width=280)
-                ).add_to(m)
+    with left:
+        box = card("map", "National intelligence map", right="")
+        with box:
+            mode, map_df = map_controls("ov")
+            st_folium(build_map(map_df, mode), use_container_width=True, height=470, key="ares_overview_map", returned_objects=[])
+            st.caption(f"{len(map_df)} of {total} candidate facilities · {mode} layer · markers show reported status or screening "
+                       "results, not verified live telemetry.")
 
-            st_folium(
-                m,
-                use_container_width=True,
-                height=460,
-                key="ares_overview_map"
-            )
-
-            st.caption(
-                f"{len(map_df)} candidate facilities · layer: {map_mode} · "
-                "markers indicate reported operational status, not verified live telemetry."
-            )
-
-        with right:
-            st.markdown('<div class="panel"><div class="panel-title">FACILITY INTELLIGENCE</div><div class="panel-sub">Inventory and evidence posture</div></div>',unsafe_allow_html=True)
-
-            st.metric("Facilities in register",total)
-            st.metric("Unknown operational status",unknown)
-            st.metric("Unverified coordinates",unverified)
-            st.metric("Facilities with elevated exposure",elevated)
-
-            st.markdown(
-                '<div class="note">Environmental exposure is not evidence of asset damage or outage. Unknown status remains unknown. Current risk assessments are preliminary screening outputs.</div>',
-                unsafe_allow_html=True
-            )
-
-        a,b = st.columns(2)
-
-        with a:
-            st.markdown('<div class="panel"><div class="panel-title">INFRASTRUCTURE REGISTER</div><div class="panel-sub">Candidate inventory by sector</div></div>',unsafe_allow_html=True)
-            st.dataframe(
-                facilities.groupby("sector",dropna=False).size().rename("Facilities").reset_index(),
-                use_container_width=True,
-                hide_index=True
-            )
-
-        with b:
-            st.markdown('<div class="panel"><div class="panel-title">PRIORITY FACILITIES</div><div class="panel-sub">Ranked by environmental exposure · not failure probability</div></div>',unsafe_allow_html=True)
-
-            if not exposure.empty:
-                cols_show = [
-                    c for c in [
-                        "facility_id",
-                        "combined_exposure",
-                        "combined_exposure_score",
-                        "main_exposure_driver",
-                        "exposure_rank"
-                    ] if c in exposure
-                ]
-                st.dataframe(exposure[cols_show].head(8),use_container_width=True,hide_index=True)
-            else:
-                st.info("No exposure assessments are available.")
-
-        st.markdown('<div class="panel"><div class="panel-title">RECENT ALERTS</div><div class="panel-sub">Generated advisories · analyst review required</div></div>',unsafe_allow_html=True)
-        st.dataframe(alerts.head(8),use_container_width=True,hide_index=True)
-
-    # -----------------------------------------------------------------
-    # INTELLIGENCE MAP
-    # -----------------------------------------------------------------
-    elif page == "Intelligence Map":
-        st.markdown('<div class="section-kicker">GEOSPATIAL / NATIONAL VIEW</div>',unsafe_allow_html=True)
-        st.title("Intelligence Map")
-
-        mode = st.segmented_control(
-            "Intelligence layer",
-            ["All Intelligence","Weather","Operations","Predictive Risk"],
-            default="All Intelligence",
-            key="map_mode"
-        )
-
-        c1,c2 = st.columns([3,1])
-
+        c1, c2 = st.columns([1, 1.5], gap="medium")
         with c1:
-            query = st.text_input(
-                "Find a facility, parish or town",
-                placeholder="Search facility name, parish or ID"
-            )
-
+            box = card("weather", "Current weather", "Latest NASA POWER daily estimate")
+            with box:
+                weather_card_body()
         with c2:
-            sector = st.selectbox(
-                "Sector",
-                ["All","Electricity","Water","Telecommunications"]
-            )
+            box = card("trends", "Environmental trends", "Rainfall & wind · national mean of facility grid cells")
+            with box:
+                window = st.segmented_control("Window", ["7d", "30d", "90d"], default="30d", key="tr_win",
+                                              label_visibility="collapsed") or "30d"
+                trends_body(window)
 
-        data = facilities.copy()
+        c3, c4 = st.columns([1.5, 1], gap="medium")
+        with c3:
+            box = card("priority", "Priority facilities", "Ranked by environmental exposure · not failure probability")
+            box.markdown(priority_html(), unsafe_allow_html=True)
+        with c4:
+            box = card("alerts", "Recent alerts", "Generated advisories · analyst review required", right=f"{n_alerts:02d} active")
+            box.markdown(alerts_html(), unsafe_allow_html=True)
 
-        if sector!="All":
-            data = data[data.sector==sector]
+    with right:
+        box = card("facility", "Facility intelligence", "Select a facility to inspect")
+        with box:
+            if ranked_ids:
+                names = dict(zip(fac["facility_id"], fac["facility_name"]))
+                fid = st.selectbox("Facility", ranked_ids, format_func=lambda i: str(names.get(i, i)),
+                                   key="fi_sel", label_visibility="collapsed")
+                st.markdown(facility_panel_html(fid), unsafe_allow_html=True)
+            else:
+                note("No facilities in the register.")
 
-        if query:
-            mask = data.astype(str).apply(
-                lambda s:s.str.contains(query,case=False,na=False)
-            ).any(axis=1)
-            data = data[mask]
+        st.session_state.setdefault("ov_rain", st.session_state.sim_rain)
+        st.session_state.setdefault("ov_wind", st.session_state.sim_wind)
+        box = card("scn", "Scenario simulation", right='<span class="tag" style="margin:0">SANDBOX</span>')
+        with box:
+            st.segmented_control("Preset", ["Moderate", "Severe"], key="scn_preset", on_change=apply_preset,
+                                 label_visibility="collapsed")
+            rain = st.slider("Rainfall intensity (mm/h)", 0, 100, key="ov_rain")
+            wind = st.slider("Sustained wind (km/h)", 0, 180, key="ov_wind")
+            st.button("Run scenario  →", key="btn_run_ov", on_click=open_simulation)
+            rb = "High" if rain >= 25 else "Moderate" if rain >= 10 else "Low"
+            wb = "High" if wind >= 60 else "Moderate" if wind >= 30 else "Low"
+            st.markdown(H(f'''<div class="kv"><span>INPUT BANDS</span><span style="color:#E9B44C">Rain {rb} · Wind {wb}</span></div>
+            <div style="font-size:10px;color:#5E7390">No impact is projected: ARES has no validated scenario model yet.</div>'''),
+                        unsafe_allow_html=True)
 
-        m = folium.Map(
-            location=[18.1096,-77.2975],
-            zoom_start=8,
-            tiles="CartoDB dark_matter"
-        )
+elif page == "Intelligence Map":
+    page_header("Intelligence Map", "Geospatial view of candidate critical infrastructure.")
+    box = card("bigmap", "National intelligence map", right="")
+    with box:
+        mode, data = map_controls("im")
+        st_folium(build_map(data, mode, big=True), use_container_width=True, height=620, key="ares_full_map", returned_objects=[])
+        st.caption(f"{len(data)} candidate records shown · {mode} layer. Facility inventory coordinates are used; "
+                   "environmental layers are not spatially interpolated.")
+    box = card("maptable", "Facility records", "Filtered inventory")
+    with box:
+        show_df(data)
 
-        for _,r in data.iterrows():
-            if pd.isna(r.latitude) or pd.isna(r.longitude):
-                continue
-
-            color = {
-                "Operational":"#36C98A",
-                "Degraded":"#E9B44C",
-                "Offline":"#F16C72",
-                "Unknown":"#8497AD"
-            }.get(str(r.operational_status),"#8497AD")
-
-            folium.CircleMarker(
-                [r.latitude,r.longitude],
-                radius=7,
-                color=color,
-                fill=True,
-                fill_color=color,
-                fill_opacity=.9,
-                tooltip=str(r.facility_name)
-            ).add_to(m)
-
-        st_folium(
-            m,
-            use_container_width=True,
-            height=610,
-            key="ares_full_map"
-        )
-
-        st.caption(
-            f"{len(data)} candidate records shown · {mode} layer selected. "
-            "The current map uses facility inventory coordinates; environmental "
-            "layers are not spatially interpolated."
-        )
-
-        st.dataframe(data,use_container_width=True,hide_index=True)
-
-    # -----------------------------------------------------------------
-    # WEATHER
-    # -----------------------------------------------------------------
-    elif page == "Weather":
-        st.markdown('<div class="section-kicker">ENVIRONMENTAL INTELLIGENCE</div>',unsafe_allow_html=True)
-        st.title("Weather & Environmental Conditions")
-        st.markdown('<div class="page-sub">NASA POWER gridded daily estimates linked to facility coordinates. Not live station or sensor readings.</div>',unsafe_allow_html=True)
-
-        if environmental.empty:
-            st.warning("No environmental observations are stored yet.")
-        else:
-            env = environmental.copy()
-            env["date"] = pd.to_datetime(env["date"],errors="coerce")
-            latest = env["date"].max()
-
-            c = st.columns(4)
-            c[0].metric("Latest observation",latest.strftime("%d %b %Y") if pd.notna(latest) else "Unknown")
-            c[1].metric("Stored observations",len(env))
-            c[2].metric("Facilities represented",env["facility_id"].nunique())
-            c[3].metric("Days in archive",env["date"].nunique())
-
-            numeric = [
-                x for x in [
-                    "precipitation_mm_day",
-                    "temperature_c",
-                    "relative_humidity_percent",
-                    "wind_speed_m_s"
-                ] if x in env
-            ]
-
-            variable = st.selectbox(
-                "Environmental variable",
-                numeric,
-                format_func=lambda x:{
-                    "precipitation_mm_day":"Daily precipitation (mm)",
-                    "temperature_c":"Temperature (°C)",
-                    "relative_humidity_percent":"Relative humidity (%)",
-                    "wind_speed_m_s":"Wind speed (m/s)"
-                }.get(x,x)
-            )
-
+elif page == "Weather":
+    page_header("Weather & Environmental Conditions",
+                "NASA POWER gridded daily estimates linked to facility coordinates. Not live station or sensor readings.")
+    if env.empty:
+        st.warning("No environmental observations are stored yet.")
+    else:
+        latest = env["date"].max()
+        kpi_row([
+            ("Latest observation", latest.strftime("%d %b %Y") if pd.notna(latest) else "Unknown", "NASA POWER", "#4CC9E0", "grid"),
+            ("Stored observations", f"{len(env):,}", "Rows in archive", "#4387F5", "building"),
+            ("Facilities represented", env["facility_id"].nunique(), "With observations", "#35D399", "building"),
+            ("Days in archive", env["date"].nunique(), "Unique dates", "#E9B44C", "grid"),
+        ])
+        numeric = [x for x in ["precipitation_mm_day", "temperature_c", "relative_humidity_percent", "wind_speed_m_s"] if x in env]
+        labels = {"precipitation_mm_day": "Daily precipitation (mm)", "temperature_c": "Temperature (°C)",
+                  "relative_humidity_percent": "Relative humidity (%)", "wind_speed_m_s": "Wind speed (m/s)"}
+        box = card("wxtrend", "Environmental trend", "National mean across facility grid cells")
+        with box:
+            variable = st.selectbox("Environmental variable", numeric, format_func=lambda x: labels.get(x, x))
             trend = env.groupby("date")[variable].mean().reset_index().sort_values("date")
-            st.line_chart(trend.set_index("date"),use_container_width=True)
+            st.line_chart(trend.set_index("date"), color="#4CC9E0")
+        box = card("wxrecent", "Recent observations", "Latest 30 rows")
+        with box:
+            show_df(env.sort_values("date", ascending=False).head(30))
+        note("NASA POWER is a gridded reanalysis/satellite-derived product with a publication delay and relatively coarse spatial "
+             "resolution. Nearby facilities may share similar grid-cell estimates. Rolling thresholds are preliminary and require "
+             "local calibration.")
+    if not indicators.empty:
+        box = card("wxind", "Latest facility environmental indicators")
+        with box:
+            show_df(indicators)
 
-            st.dataframe(
-                env.sort_values("date",ascending=False).head(30),
-                use_container_width=True,
-                hide_index=True
-            )
+elif page == "Infrastructure":
+    page_header("Infrastructure Intelligence", "Facility inventory, operational status and available vulnerability evidence.")
+    sector = st.selectbox("Infrastructure sector", ["All", "Electricity", "Water", "Telecommunications"])
+    data = fac if sector == "All" else fac[fac.sector == sector]
+    kpi_row([
+        ("Facilities", len(data), sector if sector != "All" else "All sectors", "#4CC9E0", "building"),
+        ("Operational", int((data.operational_status == "Operational").sum()), "Reported status", "#35D399", "grid"),
+        ("Degraded / offline", int(data.operational_status.isin(["Degraded", "Offline"]).sum()), "Explicit records only", "#E9B44C", "warn"),
+        ("Unknown status", int((data.operational_status == "Unknown").sum()), "Not assumed an outage", "#7F93AA", "warn"),
+    ])
+    box = card("infra", "Asset register", "Candidate inventory")
+    with box:
+        show_df(data)
+    if not vulnerability.empty:
+        box = card("vuln", "Vulnerability evidence assessment")
+        with box:
+            show_df(vulnerability)
+    note("Vulnerability scoring is incomplete when one or more required evidence components are missing. An unassessed facility is "
+         "not assumed safe or resilient. Elevation is a terrain-model estimate, not a site survey.")
 
-            st.markdown(
-                '<div class="note">NASA POWER is a gridded reanalysis/satellite-derived product with a publication delay and relatively coarse spatial resolution. Nearby facilities may share similar grid-cell estimates. Rolling thresholds are preliminary and require local calibration.</div>',
-                unsafe_allow_html=True
-            )
+elif page == "Risk Assessment":
+    page_header("Risk Assessment",
+                "Environmental exposure combined with infrastructure vulnerability evidence, with missing evidence kept explicit.")
+    if "integrated_assessment_status" in integrated:
+        box = card("risk_int", "Integrated assessment",
+                   "Coverage is shown separately from risk · combined score withheld where evidence is incomplete")
+        with box:
+            show_df(integrated)
+    if not exposure.empty:
+        box = card("risk_exp", "Environmental exposure screening")
+        with box:
+            show_df(exposure)
+    if not vulnerability.empty:
+        box = card("risk_vuln", "Infrastructure vulnerability")
+        with box:
+            show_df(vulnerability)
+    note("These are preliminary research assessments, not validated probabilities of failure, engineering certifications or "
+         "operational determinations. Exposure describes environmental conditions; it does not prove damage or service disruption.")
 
-        if not indicators.empty:
-            st.subheader("Latest facility environmental indicators")
-            st.dataframe(indicators,use_container_width=True,hide_index=True)
-
-    # -----------------------------------------------------------------
-    # INFRASTRUCTURE
-    # -----------------------------------------------------------------
-    elif page == "Infrastructure":
-        st.markdown('<div class="section-kicker">ASSET REGISTER / VULNERABILITY EVIDENCE</div>',unsafe_allow_html=True)
-        st.title("Infrastructure Intelligence")
-        st.markdown('<div class="page-sub">Facility inventory, operational status and available vulnerability evidence.</div>',unsafe_allow_html=True)
-
-        sector = st.selectbox(
-            "Infrastructure sector",
-            ["All","Electricity","Water","Telecommunications"]
-        )
-
-        data = facilities if sector=="All" else facilities[facilities.sector==sector]
-
-        c = st.columns(4)
-        c[0].metric("Facilities",len(data))
-        c[1].metric("Operational",int((data.operational_status=="Operational").sum()))
-        c[2].metric("Degraded / offline",int(data.operational_status.isin(["Degraded","Offline"]).sum()))
-        c[3].metric("Unknown status",int((data.operational_status=="Unknown").sum()))
-
-        st.dataframe(data,use_container_width=True,hide_index=True)
-
-        st.subheader("Vulnerability evidence assessment")
-
-        if not vulnerability.empty:
-            st.dataframe(vulnerability,use_container_width=True,hide_index=True)
-
-        st.markdown(
-            '<div class="note">Vulnerability scoring is incomplete when one or more required evidence components are missing. An unassessed facility is not assumed safe or resilient. Elevation is a terrain-model estimate, not a site survey.</div>',
-            unsafe_allow_html=True
-        )
-
-    # -----------------------------------------------------------------
-    # RISK ASSESSMENT
-    # -----------------------------------------------------------------
-    elif page == "Risk Assessment":
-        st.markdown('<div class="section-kicker">INTEGRATED ASSESSMENT</div>',unsafe_allow_html=True)
-        st.title("Risk Assessment")
-        st.markdown('<div class="page-sub">Environmental exposure combined with infrastructure vulnerability evidence, with missing evidence kept explicit.</div>',unsafe_allow_html=True)
-
-        if "integrated_assessment_status" in integrated:
-            st.dataframe(integrated,use_container_width=True,hide_index=True)
-            st.caption(
-                "Assessment coverage is shown separately from risk. "
-                "A combined risk score is withheld where vulnerability evidence is incomplete."
-            )
-
-        st.subheader("Environmental exposure screening")
-
-        if not exposure.empty:
-            st.dataframe(exposure,use_container_width=True,hide_index=True)
-
-        st.subheader("Infrastructure vulnerability")
-
-        if not vulnerability.empty:
-            st.dataframe(vulnerability,use_container_width=True,hide_index=True)
-
-        st.markdown(
-            '<div class="note">These are preliminary research assessments, not validated probabilities of failure, engineering certifications or operational determinations. Exposure describes environmental conditions; it does not prove damage or service disruption.</div>',
-            unsafe_allow_html=True
-        )
-
-    # -----------------------------------------------------------------
-    # SCENARIO SIMULATION
-    # -----------------------------------------------------------------
-    elif page == "Simulation Centre":
-        st.markdown('<div class="section-kicker">SCENARIO INTELLIGENCE / SANDBOX</div>',unsafe_allow_html=True)
-        st.title("Scenario Simulation")
-        st.markdown('<div class="page-sub">Explore illustrative rainfall and wind inputs. This sandbox does not generate a forecast or validated impact prediction.</div>',unsafe_allow_html=True)
-
-        left,right = st.columns([1,1])
-
-        with left:
-            st.markdown('<div class="panel"><div class="panel-title">SCENARIO PARAMETERS</div><div class="panel-sub">Analyst-defined hypothetical conditions</div></div>',unsafe_allow_html=True)
-
-            parish = st.selectbox(
-                "Area of interest",
-                sorted(facilities["parish"].dropna().astype(str).unique())
-            )
-
-            rainfall = st.slider("Rainfall intensity (mm/h)",0,100,20,1)
-            wind = st.slider("Sustained wind (km/h)",0,180,70,1)
-
-            duration = st.select_slider(
-                "Scenario duration",
-                options=[1,3,6,12,24],
-                value=6,
-                format_func=lambda x:f"{x} hours"
-            )
-
-            run = st.button("Run illustrative scenario",use_container_width=True)
-
-        with right:
-            st.markdown('<div class="panel"><div class="panel-title">SCENARIO OUTPUT</div><div class="panel-sub">Transparent screening preview · not a forecast</div></div>',unsafe_allow_html=True)
-
+elif page == "Simulation Centre":
+    page_header("Scenario Simulation",
+                "Explore illustrative rainfall and wind inputs. This sandbox does not generate a forecast or validated impact prediction.")
+    st.session_state.setdefault("sm_rain", st.session_state.sim_rain)
+    st.session_state.setdefault("sm_wind", st.session_state.sim_wind)
+    left, right = st.columns(2, gap="medium")
+    with left:
+        box = card("sim_in", "Scenario parameters", "Analyst-defined hypothetical conditions", right='<span class="tag" style="margin:0">SANDBOX</span>')
+        with box:
+            parish = st.selectbox("Area of interest", sorted(facilities["parish"].dropna().astype(str).unique()))
+            rainfall = st.slider("Rainfall intensity (mm/h)", 0, 100, key="sm_rain")
+            wind = st.slider("Sustained wind (km/h)", 0, 180, key="sm_wind")
+            duration = st.select_slider("Scenario duration", options=[1, 3, 6, 12, 24], value=6, format_func=lambda x: f"{x} hours")
+            run = st.button("Run illustrative scenario", key="btn_run_sim")
+            st.session_state.sim_rain, st.session_state.sim_wind = rainfall, wind
+    with right:
+        box = card("sim_out", "Scenario output", "Transparent screening preview · not a forecast")
+        with box:
             if run:
-                area = facilities[facilities.parish.astype(str)==parish]
-
-                baseline = int(
-                    integrated[
-                        integrated.facility_id.isin(area.facility_id)
-                    ]["combined_exposure"].isin(
-                        ["Elevated","High","Very High"]
-                    ).sum()
-                ) if "combined_exposure" in integrated else 0
-
-                rain_band = "High" if rainfall>=25 else "Moderate" if rainfall>=10 else "Low"
-                wind_band = "High" if wind>=60 else "Moderate" if wind>=30 else "Low"
-
-                st.metric("Facilities in selected parish",len(area))
-                st.metric("Existing elevated exposure records",baseline)
-                st.write(f"**Input rainfall band:** {rain_band}")
-                st.write(f"**Input wind band:** {wind_band}")
-                st.write(f"**Duration:** {duration} hours")
-
-                st.markdown(
-                    '<div class="note">No projected additional assets at risk, outages or availability values are calculated. The current platform lacks a validated scenario impact model and facility-level engineering thresholds.</div>',
-                    unsafe_allow_html=True
-                )
+                area = facilities[facilities.parish.astype(str) == parish]
+                baseline = int(integrated[integrated.facility_id.isin(area.facility_id)]["combined_exposure"]
+                               .isin(["Elevated", "High", "Very High"]).sum()) if "combined_exposure" in integrated else 0
+                rain_band = "High" if rainfall >= 25 else "Moderate" if rainfall >= 10 else "Low"
+                wind_band = "High" if wind >= 60 else "Moderate" if wind >= 30 else "Low"
+                st.markdown(H(f'''<div style="display:flex;gap:10px">
+                <div class="sc" style="flex:1"><small>Facilities in parish</small><div class="n">{len(area)}</div></div>
+                <div class="sc" style="flex:1"><small>Existing elevated exposure</small><div class="n" style="color:#E9B44C">{baseline}</div></div></div>
+                <div class="kv"><span>Input rainfall band</span><span>{rain_band}</span></div>
+                <div class="kv"><span>Input wind band</span><span>{wind_band}</span></div>
+                <div class="kv"><span>Duration</span><span>{duration} hours</span></div>'''), unsafe_allow_html=True)
+                note("No projected additional assets at risk, outages or availability values are calculated. The current platform "
+                     "lacks a validated scenario impact model and facility-level engineering thresholds.")
             else:
                 st.info("Set scenario parameters and select Run to display the screening context.")
+    note("ARES will only display quantified impacts after a documented, validated model and defensible input evidence are implemented.")
 
-        st.markdown(
-            '<div class="note">Simulation outputs in the visual reference are explicitly illustrative. ARES will only display quantified impacts after a documented, validated model and defensible input evidence are implemented.</div>',
-            unsafe_allow_html=True
-        )
+elif page == "Alerts":
+    page_header("Alerts & Advisories",
+                "System-generated environmental exposure and evidence-quality advisories. Analyst review is required.")
+    if alerts.empty:
+        st.success("No alerts currently generated.")
+    else:
+        shown = alerts
+        if "priority" in alerts:
+            level = st.selectbox("Priority", ["All"] + sorted(alerts["priority"].dropna().astype(str).unique()))
+            shown = alerts if level == "All" else alerts[alerts.priority.astype(str) == level]
+        box = card("alerts_all", "Generated advisories", right=f"{len(shown)} shown of {n_alerts}")
+        box.markdown(alerts_html(limit=6), unsafe_allow_html=True)
+        with box:
+            show_df(shown)
+    note("An environmental exposure advisory is not a confirmed incident. Operational alerts are generated only from explicit "
+         "Degraded or Offline records; Unknown status is not treated as an outage.")
 
-    # -----------------------------------------------------------------
-    # ALERTS
-    # -----------------------------------------------------------------
-    elif page == "Alerts":
-        st.markdown('<div class="section-kicker">EVENT & ADVISORY MANAGEMENT</div>',unsafe_allow_html=True)
-        st.title("Alerts & Advisories")
-        st.markdown('<div class="page-sub">System-generated environmental exposure and evidence-quality advisories. Analyst review is required.</div>',unsafe_allow_html=True)
+elif page == "Reports":
+    page_header("Reports & Data Exports", "Download current platform datasets for analyst review and further validation.")
+    exports = [
+        ("national", "National inventory", facilities, "Download facility register (CSV)", "ares_facility_register.csv"),
+        ("integrated", "Integrated assessments", integrated, "Download integrated assessments (CSV)", "ares_integrated_assessments.csv"),
+        ("env", "Environmental observations", env, "Download environmental observations (CSV)", "ares_environmental_observations.csv"),
+        ("alerts", "Generated alerts", alerts, "Download alerts (CSV)", "ares_alerts.csv"),
+    ]
+    for key, title, df, label, fname in exports:
+        box = card(f"rep_{key}", title, f"{len(df):,} rows")
+        with box:
+            if key in ("national", "integrated"):
+                show_df(df)
+            st.download_button(label, df.to_csv(index=False).encode("utf-8"), fname, "text/csv", key=f"dl_{key}")
+    note("Exports retain the current evidence limitations and data labels. They are research outputs, not operationally verified "
+         "situation reports.")
 
-        if alerts.empty:
-            st.success("No alerts currently generated.")
-        else:
-            if "priority" in alerts:
-                levels = ["All"] + sorted(alerts["priority"].dropna().astype(str).unique())
-                level = st.selectbox("Priority",levels)
-                shown = alerts if level=="All" else alerts[alerts.priority.astype(str)==level]
-            else:
-                shown = alerts
-
-            st.metric("Generated advisories",len(alerts))
-            st.dataframe(shown,use_container_width=True,hide_index=True)
-
-        st.markdown(
-            '<div class="note">An environmental exposure advisory is not a confirmed incident. Operational alerts are generated only from explicit Degraded or Offline records; Unknown status is not treated as an outage.</div>',
-            unsafe_allow_html=True
-        )
-
-    # -----------------------------------------------------------------
-    # REPORTS
-    # -----------------------------------------------------------------
-    elif page == "Reports":
-        st.markdown('<div class="section-kicker">SITUATION REPORTING / EXPORTS</div>',unsafe_allow_html=True)
-        st.title("Reports & Data Exports")
-        st.markdown('<div class="page-sub">Download current platform datasets for analyst review and further validation.</div>',unsafe_allow_html=True)
-
-        st.subheader("National inventory")
-        st.dataframe(facilities,use_container_width=True,hide_index=True)
-
-        st.download_button(
-            "Download facility register (CSV)",
-            facilities.to_csv(index=False).encode("utf-8"),
-            "ares_facility_register.csv",
-            "text/csv"
-        )
-
-        st.subheader("Integrated assessments")
-        st.dataframe(integrated,use_container_width=True,hide_index=True)
-
-        st.download_button(
-            "Download integrated assessments (CSV)",
-            integrated.to_csv(index=False).encode("utf-8"),
-            "ares_integrated_assessments.csv",
-            "text/csv"
-        )
-
-        st.subheader("Environmental observations")
-
-        st.download_button(
-            "Download environmental observations (CSV)",
-            environmental.to_csv(index=False).encode("utf-8"),
-            "ares_environmental_observations.csv",
-            "text/csv"
-        )
-
-        st.subheader("Generated alerts")
-
-        st.download_button(
-            "Download alerts (CSV)",
-            alerts.to_csv(index=False).encode("utf-8"),
-            "ares_alerts.csv",
-            "text/csv"
-        )
-
-        st.markdown(
-            '<div class="note">Exports retain the current evidence limitations and data labels. They are research outputs, not operationally verified situation reports.</div>',
-            unsafe_allow_html=True
-        )
-
-    st.markdown(
-        '<div style="border-top:1px solid #20334B;margin-top:28px;padding-top:12px;color:#60758C;font:9px DM Mono,monospace;letter-spacing:1px">ARES INTELLIGENCE · RESEARCH PROTOTYPE · JAMAICA · VERIFY SOURCE DATA BEFORE OPERATIONAL USE</div>',
-        unsafe_allow_html=True
-    )
+st.markdown('<div style="border-top:1px solid #1A2A41;margin-top:26px;padding-top:12px;color:#5E7390;font-size:10px;letter-spacing:.8px">'
+            'ARES INTELLIGENCE · RESEARCH PROTOTYPE · JAMAICA · VERIFY SOURCE DATA BEFORE OPERATIONAL USE</div>',
+            unsafe_allow_html=True)
