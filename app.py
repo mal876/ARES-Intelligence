@@ -25,8 +25,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-JM_TZ = timezone(timedelta(hours=-5))  # Jamaica: EST, no daylight saving
-PARISH_GEOJSON = "Data/jamaica_parishes.geojson"  # optional (geoBoundaries); drawn if the file exists
+JM_TZ = timezone(timedelta(hours=-5))  
+PARISH_GEOJSON = "Data/jamaica_parishes.geojson"  
 
 # CARTO's free dark tiles now return an "API KEY REQUIRED" watermark, so use key-free basemaps.
 # Switch BASEMAP to "osm_dark" if Esri tiles are blocked on your network.

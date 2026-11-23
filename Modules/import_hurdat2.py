@@ -14,12 +14,7 @@ from Modules.storm_intelligence_store import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-HURDAT2_PATH = (
-    PROJECT_ROOT
-    / "data"
-    / "raw"
-    / "hurdat2=1851=2025-092326.txt"
-)
+HURDAT2_PATH = PROJECT_ROOT / "Data" / "Raw" / "hurdat2-1851-2025-092326.txt"
 
 REPORT_PATH = (
     PROJECT_ROOT
@@ -32,12 +27,10 @@ SOURCE_TITLE = "Atlantic Hurricane Database (HURDAT2)"
 SOURCE_ORGANISATION = "NOAA National Hurricane Center"
 SOURCE_URL = "https://www.nhc.noaa.gov/data/#hurdat"
 
-# Initial screening threshold. This is a research filter,
-# not a definition of whether a storm affected Jamaica.
+
 JAMAICA_SCREENING_DISTANCE_KM = 200
 
-# Approximate reference locations along Jamaica's coastline.
-# These are used for broad screening, not precise coastline analysis.
+
 JAMAICA_REFERENCE_POINTS = [
     (18.476, -77.920),  # Montego Bay area
     (18.268, -78.350),  # Negril area
@@ -46,21 +39,29 @@ JAMAICA_REFERENCE_POINTS = [
 ]
 
 
-def parse_coordinate(value, hemisphere):
-    """Convert HURDAT2 coordinates such as 176N or 0768W."""
+def parse_coordinate(value, hemisphere=None):
+    """
+    Convert HURDAT2 coordinates to decimal degrees.
 
+    Examples:
+        12.0N -> 12.0
+        54.0W -> -54.0
+    """
     value = str(value).strip().upper()
 
     if not value:
         return None
 
-    try:
-        coordinate = float(value) / 10
-    except ValueError:
-        return None
+    if hemisphere is None:
+        hemisphere = value[-1]
+        value = value[:-1]
 
-    if hemisphere == "S" or hemisphere == "W":
-        coordinate *= -1
+    coordinate = float(value)
+
+    if hemisphere in ("S", "W"):
+        coordinate = -abs(coordinate)
+    elif hemisphere in ("N", "E"):
+        coordinate = abs(coordinate)
 
     return coordinate
 
@@ -145,8 +146,7 @@ def parse_hurdat2_file(file_path):
             if not row or not row[0]:
                 continue
 
-            # HURDAT2 storm header:
-            # AL081988, GILBERT, 35
+            
             is_header = (
                 len(row) >= 3
                 and row[0].startswith("AL")
@@ -455,7 +455,7 @@ def run_bulk_import():
         ].head(15).to_string(index=False)
     )
 
-    # Confirm that Gilbert remains in the database.
+    
     gilbert = report[
         report["storm_id"] == "AL081988"
     ]

@@ -1,4 +1,7 @@
 
+import sqlite3
+from pathlib import Path
+
 import pandas as pd
 
 from Modules.exposure_assessment import assess_facility_exposure
@@ -7,14 +10,96 @@ from Modules.infrastructure_vulnerability import (
 )
 
 
+DB_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "data"
+    / "processed"
+    / "ares_environmental.db"
+)
+
+
+def load_historical_context():
+    """Load documented historical damage records."""
+
+    if not DB_PATH.exists():
+        return pd.DataFrame()
+
+    with sqlite3.connect(DB_PATH) as conn:
+        return pd.read_sql_query(
+            """
+            SELECT
+                event_name,
+                event_year,
+                parish,
+                sector,
+                evidence_level,
+                confidence
+            FROM historical_damage
+            """,
+            conn,
+        )
+
+
+def add_historical_context(integrated):
+    """Attach relevant historical records without scoring them."""
+
+    history = load_historical_context()
+
+    integrated["historical_evidence_count"] = 0
+    integrated["historical_events"] = "None recorded"
+    integrated["historical_context_status"] = "No matching records"
+
+    if history.empty:
+        return integrated
+
+    for index, facility in integrated.iterrows():
+        sector = facility.get("sector")
+        parish = facility.get("parish")
+
+        if pd.isna(sector):
+            continue
+
+        matches = history[
+            history["sector"] == sector
+        ]
+
+        # Include national records and records for this parish.
+        if pd.notna(parish):
+            matches = matches[
+                matches["parish"].isna()
+                | (matches["parish"] == parish)
+            ]
+        else:
+            matches = matches[matches["parish"].isna()]
+
+        if matches.empty:
+            continue
+
+        events = (
+            matches[["event_name", "event_year"]]
+            .drop_duplicates()
+        )
+
+        event_names = [
+            f"{row.event_name} ({int(row.event_year)})"
+            for row in events.itertuples(index=False)
+        ]
+
+        integrated.at[index, "historical_evidence_count"] = len(matches)
+        integrated.at[index, "historical_events"] = ", ".join(event_names)
+        integrated.at[index, "historical_context_status"] = (
+            "Historical sector/parish context available"
+        )
+
+    return integrated
+
+
 def assess_integrated_risk(exposure=None, vulnerability=None):
     """
-    Join environmental exposure and infrastructure vulnerability
-    assessments by facility_id.
+    Combine exposure, vulnerability and historical context.
 
-    This initial version does not calculate a combined risk score.
-    It preserves incomplete evidence and identifies where further
-    assessment is required.
+    Historical records provide context only.
+    They do not directly increase a facility's risk score.
     """
 
     if exposure is None:
@@ -35,7 +120,6 @@ def assess_integrated_risk(exposure=None, vulnerability=None):
     if vulnerability["facility_id"].duplicated().any():
         raise ValueError("Vulnerability data contains duplicate facility IDs.")
 
-    # Preserve all facilities, including unmatched records.
     integrated = exposure.merge(
         vulnerability,
         on="facility_id",
@@ -71,11 +155,13 @@ def assess_integrated_risk(exposure=None, vulnerability=None):
 
     integrated["assessment_basis"] = (
         "Environmental exposure and infrastructure vulnerability "
-        "are displayed separately. No validated combined risk score "
-        "has been calculated."
+        "are displayed separately. Historical damage records provide "
+        "context only. No validated combined risk score is calculated."
     )
 
     integrated = integrated.drop(columns=["_merge"])
+
+    integrated = add_historical_context(integrated)
 
     if "exposure_rank" in integrated.columns:
         integrated = integrated.sort_values(
