@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
 
-from Modules.data_loader import load_facilities
+from Modules.data_loader import load_facilities, update_facility_status
 from Modules.environmental_store import load_environmental_data
 from Modules.environmental_indicators import get_latest_facility_indicators
 from Modules.exposure_assessment import assess_facility_exposure
@@ -786,25 +786,103 @@ elif page == "Weather":
         with box:
             show_df(indicators)
 
+
 elif page == "Infrastructure":
-    page_header("Infrastructure Intelligence", "Facility inventory, operational status and available vulnerability evidence.")
-    sector = st.selectbox("Infrastructure sector", ["All", "Electricity", "Water", "Telecommunications"])
+
+    page_header(
+        "Infrastructure Intelligence",
+        "Facility inventory, operational status and available vulnerability evidence."
+    )
+
+    sector = st.selectbox(
+        "Infrastructure sector",
+        ["All", "Electricity", "Water", "Telecommunications"]
+    )
+
     data = fac if sector == "All" else fac[fac.sector == sector]
+
     kpi_row([
         ("Facilities", len(data), sector if sector != "All" else "All sectors", "#4CC9E0", "building"),
         ("Operational", int((data.operational_status == "Operational").sum()), "Reported status", "#35D399", "grid"),
         ("Degraded / offline", int(data.operational_status.isin(["Degraded", "Offline"]).sum()), "Explicit records only", "#E9B44C", "warn"),
         ("Unknown status", int((data.operational_status == "Unknown").sum()), "Not assumed an outage", "#7F93AA", "warn"),
     ])
+
+    box = card("status_update", "Update facility status",
+               "Record a status change with its supporting evidence")
+
+    with box:
+        facility_options = data["facility_id"].dropna().astype(str).tolist()
+
+        if facility_options:
+            with st.form("facility_status_form"):
+                selected_id = st.selectbox(
+                    "Facility",
+                    facility_options,
+                    format_func=lambda fid: (
+                        f"{fid} — "
+                        f"{data.loc[data.facility_id.astype(str) == fid, 'facility_name'].iloc[0]}"
+                    )
+                )
+
+                new_status = st.selectbox(
+                    "Operational status",
+                    ["Unknown", "Operational", "Degraded", "Offline"]
+                )
+
+                evidence_source = st.text_input(
+                    "Evidence source / review note",
+                    placeholder="e.g. Operator report, dated inspection, official notice"
+                )
+
+                review_date = st.date_input(
+                    "Evidence review date",
+                    value=datetime.now(JM_TZ).date()
+                )
+
+                submitted = st.form_submit_button(
+                    "Save status update",
+                    use_container_width=True
+                )
+
+                if submitted:
+                    if new_status != "Unknown" and not evidence_source.strip():
+                        st.error("Provide an evidence source before recording this status.")
+                    else:
+                        try:
+                            update_facility_status(
+                                selected_id,
+                                new_status,
+                                evidence_source.strip() or "Status remains unverified",
+                                review_date.isoformat()
+                            )
+
+                            st.cache_data.clear()
+                            st.success("Facility status saved.")
+                            st.rerun()
+
+                        except Exception as exc:
+                            st.error(f"Could not update facility status: {exc}")
+        else:
+            st.info("No facilities are available for this sector.")
+
     box = card("infra", "Asset register", "Candidate inventory")
+
     with box:
         show_df(data)
+
     if not vulnerability.empty:
         box = card("vuln", "Vulnerability evidence assessment")
+
         with box:
             show_df(vulnerability)
-    note("Vulnerability scoring is incomplete when one or more required evidence components are missing. An unassessed facility is "
-         "not assumed safe or resilient. Elevation is a terrain-model estimate, not a site survey.")
+
+    note(
+        "Vulnerability scoring is incomplete when one or more required evidence "
+        "components are missing. An unassessed facility is not assumed safe or "
+        "resilient. Elevation is a terrain-model estimate, not a site survey. "
+        "Operational status changes should be supported by dated evidence."
+    )
 
 elif page == "Risk Assessment":
     page_header("Risk Assessment",
