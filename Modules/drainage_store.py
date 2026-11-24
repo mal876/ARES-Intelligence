@@ -1,4 +1,3 @@
-
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
@@ -7,7 +6,7 @@ import pandas as pd
 
 DB_PATH = (
     Path(__file__).resolve().parent.parent
-    / "data"
+    / "Data"
     / "processed"
     / "ares_environmental.db"
 )

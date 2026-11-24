@@ -1,4 +1,3 @@
-
 import pandas as pd
 
 from Modules.environmental_indicators import (
@@ -68,7 +67,19 @@ def assess_facility_exposure(indicators=None):
         indicators = get_latest_facility_indicators()
 
     if indicators.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=[
+            "facility_id",
+            "rainfall_7day_mm",
+            "wind_7day_max_m_s",
+            "rainfall_exposure_score",
+            "wind_exposure_score",
+            "rainfall_exposure",
+            "wind_exposure",
+            "combined_exposure_score",
+            "combined_exposure",
+            "main_exposure_driver",
+            "exposure_rank",
+        ])
 
     df = indicators.copy()
 

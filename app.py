@@ -787,11 +787,18 @@ elif page == "Weather":
             show_df(indicators)
 
 
+
 elif page == "Infrastructure":
+
+    import sqlite3
+    from pathlib import Path
+    from datetime import datetime, timezone
+
+    ARES_DB = Path("Data/processed/ares_environmental.db")
 
     page_header(
         "Infrastructure Intelligence",
-        "Facility inventory, operational status and available vulnerability evidence."
+        "Facility inventory, operational status and evidence-driven status review."
     )
 
     sector = st.selectbox(
@@ -808,8 +815,222 @@ elif page == "Infrastructure":
         ("Unknown status", int((data.operational_status == "Unknown").sum()), "Not assumed an outage", "#7F93AA", "warn"),
     ])
 
-    box = card("status_update", "Update facility status",
-               "Record a status change with its supporting evidence")
+    # ---------------------------------------------------------
+    # EVIDENCE REVIEW
+    # ---------------------------------------------------------
+
+    box = card(
+        "evidence_review",
+        "Automated status evidence review",
+        "Review source-derived proposals before they update the master asset register."
+    )
+
+    with box:
+        try:
+            with sqlite3.connect(ARES_DB) as con:
+                con.row_factory = sqlite3.Row
+
+                pending = con.execute("""
+                    SELECT
+                        p.*,
+                        m.facility_name,
+                        m.parish,
+                        m.operational_status AS current_status
+                    FROM operational_status_proposals p
+                    JOIN master_assets m
+                      ON m.ares_asset_id = p.ares_asset_id
+                    WHERE p.review_state = 'Pending'
+                    ORDER BY p.proposal_id
+                """).fetchall()
+
+                history = con.execute("""
+                    SELECT
+                        p.proposal_id,
+                        p.ares_asset_id,
+                        m.facility_name,
+                        p.proposed_status,
+                        p.review_state,
+                        p.reviewed_by,
+                        p.reviewed_at_utc
+                    FROM operational_status_proposals p
+                    JOIN master_assets m
+                      ON m.ares_asset_id = p.ares_asset_id
+                    WHERE p.review_state != 'Pending'
+                    ORDER BY p.reviewed_at_utc DESC
+                    LIMIT 20
+                """).fetchall()
+
+            # Restrict proposals to the selected sector.
+            if sector != "All" and "ares_asset_id" in data.columns:
+                visible_asset_ids = set(
+                    data["ares_asset_id"].dropna().astype(str)
+                )
+                pending = [
+                    p for p in pending
+                    if p["ares_asset_id"] in visible_asset_ids
+                ]
+
+            st.metric("Pending proposals", len(pending))
+
+            if pending:
+                proposal_options = {
+                    f"#{p['proposal_id']} — {p['facility_name']} "
+                    f"({p['proposed_status']})": p
+                    for p in pending
+                }
+
+                selected_label = st.selectbox(
+                    "Select a proposal to review",
+                    list(proposal_options.keys()),
+                    key="ares_proposal_selection"
+                )
+
+                proposal = proposal_options[selected_label]
+
+                st.markdown("#### Proposal evidence")
+
+                st.write("**Asset:**", proposal["facility_name"])
+                st.write("**ARES asset ID:**", proposal["ares_asset_id"])
+                st.write("**Parish:**", proposal["parish"])
+                st.write("**Source asset ID:**", proposal["source_asset_id"])
+                st.write("**Source asset name:**", proposal["source_name"])
+                st.write("**Current master status:**", proposal["current_status"])
+                st.write("**Source-reported status:**", proposal["source_reported_status"])
+                st.write("**Proposed status:**", proposal["proposed_status"])
+                st.write("**Match confidence:**", proposal["match_confidence"])
+                st.write("**Match method:**", proposal["match_method"])
+                st.write("**Review notes:**", proposal["review_notes"])
+                st.write("**Source document:**", proposal["source_document"])
+                st.write("**Document audit date:**", proposal["document_audit_date"])
+                st.caption(
+                    "The document audit date is not necessarily the date the "
+                    "facility's operational status was last checked."
+                )
+
+                reviewer = st.text_input(
+                    "Reviewer name or role",
+                    key="ares_proposal_reviewer"
+                )
+
+                col1, col2 = st.columns(2)
+
+                with col1:
+                    approve_clicked = st.button(
+                        "Approve proposal",
+                        type="primary",
+                        use_container_width=True,
+                        key="approve_ares_proposal"
+                    )
+
+                with col2:
+                    reject_clicked = st.button(
+                        "Reject proposal",
+                        use_container_width=True,
+                        key="reject_ares_proposal"
+                    )
+
+                if approve_clicked or reject_clicked:
+
+                    if not reviewer.strip():
+                        st.error("Enter a reviewer name or role first.")
+
+                    else:
+                        now = datetime.now(timezone.utc).isoformat(
+                            timespec="seconds"
+                        )
+
+                        decision = (
+                            "Approved" if approve_clicked else "Rejected"
+                        )
+
+                        try:
+                            with sqlite3.connect(ARES_DB) as con:
+                                con.execute("PRAGMA foreign_keys = ON")
+
+                                # Only act if the proposal is still pending.
+                                current = con.execute("""
+                                    SELECT review_state
+                                    FROM operational_status_proposals
+                                    WHERE proposal_id = ?
+                                """, (proposal["proposal_id"],)).fetchone()
+
+                                if current is None or current[0] != "Pending":
+                                    raise ValueError(
+                                        "This proposal is no longer pending. Refresh the page."
+                                    )
+
+                                if approve_clicked:
+                                    source_label = (
+                                        f"Source-reported: {proposal['source_document']} "
+                                        f"| Dataset asset: {proposal['source_asset_id']} "
+                                        f"| Reviewed by: {reviewer.strip()} "
+                                        f"| Review time UTC: {now}"
+                                    )
+
+                                    con.execute("""
+                                        UPDATE master_assets
+                                        SET operational_status = ?,
+                                            operational_status_source = ?,
+                                            updated_at_utc = ?
+                                        WHERE ares_asset_id = ?
+                                    """, (
+                                        proposal["proposed_status"],
+                                        source_label,
+                                        now,
+                                        proposal["ares_asset_id"]
+                                    ))
+
+                                con.execute("""
+                                    UPDATE operational_status_proposals
+                                    SET review_state = ?,
+                                        reviewed_by = ?,
+                                        reviewed_at_utc = ?,
+                                        updated_at_utc = ?
+                                    WHERE proposal_id = ?
+                                      AND review_state = 'Pending'
+                                """, (
+                                    decision,
+                                    reviewer.strip(),
+                                    now,
+                                    now,
+                                    proposal["proposal_id"]
+                                ))
+
+                            st.cache_data.clear()
+                            st.success(
+                                f"Proposal {proposal['proposal_id']} {decision.lower()}."
+                            )
+                            st.rerun()
+
+                        except Exception as exc:
+                            st.error(f"Could not process proposal: {exc}")
+
+            else:
+                st.success(
+                    "There are no pending proposals for this sector."
+                )
+
+            if history:
+                st.markdown("#### Recent review decisions")
+                history_rows = [dict(row) for row in history]
+                st.dataframe(
+                    history_rows,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+        except Exception as exc:
+            st.error(f"Could not load evidence proposals: {exc}")
+
+    # ---------------------------------------------------------
+    # MANUAL STATUS UPDATE
+    # ---------------------------------------------------------
+
+    box = card(
+        "status_update",
+        "Manual status update",
+        "Record a status change with its supporting evidence."
+    )
 
     with box:
         facility_options = data["facility_id"].dropna().astype(str).tolist()
@@ -847,13 +1068,15 @@ elif page == "Infrastructure":
 
                 if submitted:
                     if new_status != "Unknown" and not evidence_source.strip():
-                        st.error("Provide an evidence source before recording this status.")
+                        st.error(
+                            "Provide an evidence source before recording this status."
+                        )
                     else:
                         try:
                             update_facility_status(
                                 selected_id,
                                 new_status,
-                                evidence_source.strip() or "Status remains unverified",
+                                evidence_source.strip() or None,
                                 review_date.isoformat()
                             )
 
@@ -865,6 +1088,10 @@ elif page == "Infrastructure":
                             st.error(f"Could not update facility status: {exc}")
         else:
             st.info("No facilities are available for this sector.")
+
+    # ---------------------------------------------------------
+    # ASSET REGISTER
+    # ---------------------------------------------------------
 
     box = card("infra", "Asset register", "Candidate inventory")
 
@@ -881,8 +1108,10 @@ elif page == "Infrastructure":
         "Vulnerability scoring is incomplete when one or more required evidence "
         "components are missing. An unassessed facility is not assumed safe or "
         "resilient. Elevation is a terrain-model estimate, not a site survey. "
-        "Operational status changes should be supported by dated evidence."
+        "Operational status changes should be supported by dated evidence. "
+        "Approved source-reported status is not equivalent to live verification."
     )
+
 
 elif page == "Risk Assessment":
     page_header("Risk Assessment",

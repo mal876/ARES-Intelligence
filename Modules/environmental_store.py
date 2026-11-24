@@ -8,7 +8,7 @@ import pandas as pd
 
 DATABASE_PATH = (
     Path(__file__).resolve().parent.parent
-    / "data"
+    / "Data"
     / "processed"
     / "ares_environmental.db"
 )

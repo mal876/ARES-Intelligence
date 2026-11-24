@@ -1,4 +1,3 @@
-
 import pandas as pd
 
 from Modules.environmental_store import load_environmental_data

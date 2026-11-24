@@ -8,13 +8,15 @@ import pandas as pd
 # DATABASE CONFIGURATION
 # =========================================================
 
+from pathlib import Path
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 DB_PATH = (
     PROJECT_ROOT
-    / "data"
+    / "Data"
     / "processed"
-    / "ares_storm_intelligence.db"
+    / "ares_environmental.db"
 )
 
 

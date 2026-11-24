@@ -2,30 +2,17 @@
 from pathlib import Path
 from datetime import date
 
+import sqlite3
 import pandas as pd
 
-DATA_PATH = (
+DB_PATH = (
     Path(__file__).resolve().parent.parent
-    / "data"
-    / "demo"
-    / "facilities.csv"
+    / "Data"
+    / "processed"
+    / "ares_environmental.db"
 )
 
-REQUIRED_COLUMNS = [
-    "facility_id",
-    "facility_name",
-    "sector",
-    "facility_type",
-    "operator",
-    "parish",
-    "latitude",
-    "longitude",
-    "operational_status",
-    "criticality",
-    "source_reference",
-    "coordinate_confidence",
-    "last_verified",
-]
+CROSSWALK_DATASET = "JAM_REGISTER"
 
 VALID_STATUSES = {
     "Operational",
@@ -35,36 +22,77 @@ VALID_STATUSES = {
 }
 
 
-def load_facilities():
-    if not DATA_PATH.exists():
+def get_connection():
+    if not DB_PATH.exists():
         raise FileNotFoundError(
-            f"Facility register not found: {DATA_PATH}"
+            f"ARES master database not found: {DB_PATH}"
         )
 
-    df = pd.read_csv(DATA_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
 
-    missing = [
-        column for column in REQUIRED_COLUMNS
-        if column not in df.columns
-    ]
 
-    if missing:
-        raise ValueError(
-            f"Missing required columns: {missing}"
+def _ensure_status_source_column(conn):
+    columns = {
+        row[1]
+        for row in conn.execute(
+            "PRAGMA table_info(master_assets)"
+        ).fetchall()
+    }
+
+    if "operational_status_source" not in columns:
+        conn.execute("""
+            ALTER TABLE master_assets
+            ADD COLUMN operational_status_source TEXT
+        """)
+        conn.commit()
+
+
+def load_facilities():
+    with get_connection() as conn:
+        _ensure_status_source_column(conn)
+
+        df = pd.read_sql_query(
+            """
+            SELECT
+                COALESCE(
+                    jam.source_asset_id,
+                    ma.ares_asset_id
+                ) AS facility_id,
+                ma.ares_asset_id,
+                ma.facility_name,
+                ma.sector,
+                ma.facility_type,
+                ma.operator,
+                ma.parish,
+                ma.latitude,
+                ma.longitude,
+                ma.operational_status,
+                ma.operational_status_source,
+                ma.criticality,
+                ma.source_reference,
+                ma.coordinate_confidence,
+                ma.last_verified,
+                ma.capacity
+            FROM master_assets AS ma
+            LEFT JOIN asset_id_crosswalk AS jam
+                ON jam.ares_asset_id = ma.ares_asset_id
+                AND jam.source_dataset = ?
+            ORDER BY ma.ares_asset_id
+            """,
+            conn,
+            params=(CROSSWALK_DATASET,)
         )
 
-    if "operational_status_source" not in df.columns:
-        df["operational_status_source"] = pd.Series(
-            pd.NA, index=df.index, dtype="string"
-        )
-
-    df["operational_status"] = (
-        df["operational_status"].astype("string")
-    )
-    df["last_verified"] = df["last_verified"].astype("string")
-    df["operational_status_source"] = (
-        df["operational_status_source"].astype("string")
-    )
+    for column in (
+        "facility_id",
+        "ares_asset_id",
+        "operational_status",
+        "operational_status_source",
+        "last_verified",
+    ):
+        df[column] = df[column].astype("string")
 
     df["latitude"] = pd.to_numeric(
         df["latitude"], errors="coerce"
@@ -132,15 +160,14 @@ def _validate_update(update):
 
 def update_facility_statuses(updates):
     """
-    Apply multiple evidence-backed status updates.
-    Saves the facility register once after validation.
+    Apply a validated batch of status updates directly to master_assets.
+    facility_id may be a JAM_REGISTER ID or an ARES master ID.
     """
 
     if not updates:
         raise ValueError("No facility updates supplied.")
 
     validated = [_validate_update(item) for item in updates]
-
     ids = [item["facility_id"] for item in validated]
 
     if len(ids) != len(set(ids)):
@@ -148,35 +175,63 @@ def update_facility_statuses(updates):
             "A batch cannot contain duplicate facility IDs."
         )
 
-    df = load_facilities()
+    updated_rows = []
 
-    for update in validated:
-        matches = df["facility_id"] == update["facility_id"]
+    with get_connection() as conn:
+        _ensure_status_source_column(conn)
 
-        if not matches.any():
-            raise ValueError(
-                f"Facility not found: {update['facility_id']}"
+        for item in validated:
+            row = conn.execute(
+                """
+                SELECT ma.ares_asset_id
+                FROM master_assets AS ma
+                LEFT JOIN asset_id_crosswalk AS jam
+                    ON jam.ares_asset_id = ma.ares_asset_id
+                    AND jam.source_dataset = ?
+                WHERE ma.ares_asset_id = ?
+                   OR jam.source_asset_id = ?
+                """,
+                (
+                    CROSSWALK_DATASET,
+                    item["facility_id"],
+                    item["facility_id"],
+                )
+            ).fetchall()
+
+            if len(row) == 0:
+                raise ValueError(
+                    f"Facility not found: {item['facility_id']}"
+                )
+
+            if len(row) > 1:
+                raise ValueError(
+                    f"Facility ID is ambiguous: {item['facility_id']}"
+                )
+
+            updated_rows.append((row[0][0], item))
+
+        for ares_asset_id, item in updated_rows:
+            conn.execute(
+                """
+                UPDATE master_assets
+                SET operational_status = ?,
+                    operational_status_source = ?,
+                    last_verified = ?,
+                    updated_at_utc = CURRENT_TIMESTAMP
+                WHERE ares_asset_id = ?
+                """,
+                (
+                    item["status"],
+                    item["evidence_source"] or None,
+                    item["verified_date"],
+                    ares_asset_id,
+                )
             )
 
-        if matches.sum() > 1:
-            raise ValueError(
-                f"Duplicate facility ID: {update['facility_id']}"
-            )
+        conn.commit()
 
-    for update in validated:
-        matches = df["facility_id"] == update["facility_id"]
-
-        df.loc[matches, "operational_status"] = update["status"]
-        df.loc[matches, "operational_status_source"] = (
-            update["evidence_source"]
-        )
-        df.loc[matches, "last_verified"] = (
-            update["verified_date"]
-        )
-
-    df.to_csv(DATA_PATH, index=False)
-
-    return df[df["facility_id"].isin(ids)].copy()
+    result = load_facilities()
+    return result[result["facility_id"].isin(ids)].copy()
 
 
 def update_facility_status(
@@ -185,10 +240,6 @@ def update_facility_status(
     evidence_source,
     verified_date=None,
 ):
-    """
-    Update one facility using documented evidence.
-    """
-
     update = {
         "facility_id": facility_id,
         "status": status,
@@ -197,5 +248,4 @@ def update_facility_status(
     }
 
     result = update_facility_statuses([update])
-
     return result.iloc[0]

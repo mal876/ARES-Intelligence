@@ -1,0 +1,10 @@
+﻿JAM_facility_id,JAM_facility_name,JAM_sector,JAM_parish,JAM_latitude,JAM_longitude,Dataset_A_asset_id,review_notes,decision
+JAM-004,JPS Hunts Bay Substation & Grid Hub,Electricity,Kingston,17.9723,-76.8098,ELC-005,JAM describes a substation/grid hub; PDF combines power station and substation.,PENDING
+JAM-009,Mona Reservoir & Hope Treatment Plant,Water,St. Andrew,18.01583,-76.75361,WAT-001,JAM combines Mona Reservoir and Hope Treatment Plant; PDF separates Mona Reservoir (WAT-001) and Mona WTP (WAT-004).,PENDING
+JAM-012,Doctor Bird Power Station,Electricity,St. Catherine,17.8967,-77.106,ELC-007,Doctor Bird name/site match; PDF describes two barges.,PENDING
+JAM-017,Content Solar Plant,Electricity,Clarendon,17.92556,-77.28306,ELC-015,"Content Solar name/parish match, but supplied coordinates differ from PDF coordinates.",PENDING
+JAM-021,"Wigton Windfarm (Phases I, II & III)",Electricity,Manchester,17.90889,-77.55861,ELC-011,Wigton name match; supplied coordinates differ from PDF published coordinates.,PENDING
+JAM-031,Eight Rivers Energy Solar Plant,Electricity,Westmoreland,18.23861,-78.08194,ELC-014,Eight Rivers/Paradise Park identity likely; supplied coordinates differ from PDF coordinates.,PENDING
+JAM-032,NWC Roaring River Water Treatment Plant,Water,Westmoreland,18.3039,-78.0686,WAT-008,Roaring River NWC plant likely match; PDF describes plant and pump.,PENDING
+JAM-038,NWC Great River Intake & Treatment Works,Water,Hanover,18.4314,-77.9818,WAT-005,Great River treatment works likely match; parish/border description differs.,PENDING
+JAM-046,NWC Martha Brae Water Treatment Plant,Water,Trelawny,18.4631,-77.6519,WAT-006,Martha Brae match likely; PDF combines No. 1 and No. 2 plants.,PENDING
