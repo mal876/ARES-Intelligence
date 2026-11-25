@@ -679,7 +679,7 @@ if page == "Overview":
     avail = f"{operational / total * 100:.1f}% reported operational" if total else "No records"
     hi_alerts = int(alerts["priority"].astype(str).str.lower().isin(["high", "critical"]).sum()) if "priority" in alerts else 0
     kpi_row([
-        ("Monitored facilities", total, f"Across {n_parishes} parishes", "#4CC9E0", "building"),
+        ("Facilities in register", total, f"Across {n_parishes} parishes · verification varies", "#4CC9E0", "building"),
         ("Operational", operational, avail, "#35D399", "grid"),
         ("Disrupted", disrupted, f"{degraded} degraded · {offline} offline", "#E9B44C", "warn"),
         ("Elevated exposure", elevated, f"{high_exp} high or very high", "#E9B44C", "warn"),
@@ -835,7 +835,27 @@ elif page == "Infrastructure":
                         p.*,
                         m.facility_name,
                         m.parish,
-                        m.operational_status AS current_status
+                        m.operational_status AS current_status,
+                        COALESCE((
+                            SELECT ax.match_confidence
+                            FROM asset_id_crosswalk ax
+                            WHERE ax.ares_asset_id = p.ares_asset_id
+                              AND ax.source_asset_id = p.source_asset_id
+                            ORDER BY CASE
+                                WHEN lower(ax.match_confidence) IN ('confirmed','high') THEN 0
+                                WHEN lower(ax.match_confidence) = 'medium' THEN 1
+                                WHEN lower(ax.match_confidence) = 'provisional' THEN 2
+                                ELSE 3
+                            END
+                            LIMIT 1
+                        ), 'Unmapped') AS crosswalk_confidence,
+                        COALESCE((
+                            SELECT ax.match_method
+                            FROM asset_id_crosswalk ax
+                            WHERE ax.ares_asset_id = p.ares_asset_id
+                              AND ax.source_asset_id = p.source_asset_id
+                            LIMIT 1
+                        ), 'No crosswalk record') AS crosswalk_method
                     FROM operational_status_proposals p
                     JOIN master_assets m
                       ON m.ares_asset_id = p.ares_asset_id
@@ -897,8 +917,19 @@ elif page == "Infrastructure":
                 st.write("**Current master status:**", proposal["current_status"])
                 st.write("**Source-reported status:**", proposal["source_reported_status"])
                 st.write("**Proposed status:**", proposal["proposed_status"])
-                st.write("**Match confidence:**", proposal["match_confidence"])
-                st.write("**Match method:**", proposal["match_method"])
+                st.write("**Proposal match confidence:**", proposal["match_confidence"])
+                st.write("**Proposal match method:**", proposal["match_method"])
+                st.write("**Asset crosswalk confidence:**", proposal["crosswalk_confidence"])
+                st.write("**Asset crosswalk method:**", proposal["crosswalk_method"])
+                identity_confirmed = str(proposal["crosswalk_confidence"]).strip().lower() in {"confirmed", "high"}
+                if identity_confirmed:
+                    st.success("Asset identity mapping meets the approval threshold.")
+                else:
+                    st.warning(
+                        "Approval is blocked: the ARES-to-source asset identity is "
+                        f"{proposal['crosswalk_confidence']}. Confirm the crosswalk first. "
+                        "You may still reject this proposal."
+                    )
                 st.write("**Review notes:**", proposal["review_notes"])
                 st.write("**Source document:**", proposal["source_document"])
                 st.write("**Document audit date:**", proposal["document_audit_date"])
@@ -919,7 +950,8 @@ elif page == "Infrastructure":
                         "Approve proposal",
                         type="primary",
                         use_container_width=True,
-                        key="approve_ares_proposal"
+                        key="approve_ares_proposal",
+                        disabled=not identity_confirmed
                     )
 
                 with col2:
@@ -960,6 +992,29 @@ elif page == "Infrastructure":
                                     )
 
                                 if approve_clicked:
+                                    # Re-check identity mapping inside the write transaction;
+                                    # never trust only the value displayed before the click.
+                                    identity = con.execute("""
+                                        SELECT match_confidence
+                                        FROM asset_id_crosswalk
+                                        WHERE ares_asset_id = ?
+                                          AND source_asset_id = ?
+                                        ORDER BY CASE
+                                            WHEN lower(match_confidence) IN ('confirmed','high') THEN 0
+                                            WHEN lower(match_confidence) = 'medium' THEN 1
+                                            WHEN lower(match_confidence) = 'provisional' THEN 2
+                                            ELSE 3
+                                        END
+                                        LIMIT 1
+                                    """, (
+                                        proposal["ares_asset_id"],
+                                        proposal["source_asset_id"]
+                                    )).fetchone()
+                                    if identity is None or str(identity[0]).strip().lower() not in {"confirmed", "high"}:
+                                        raise ValueError(
+                                            "Approval blocked: asset identity crosswalk is not High or Confirmed."
+                                        )
+
                                     source_label = (
                                         f"Source-reported: {proposal['source_document']} "
                                         f"| Dataset asset: {proposal['source_asset_id']} "
