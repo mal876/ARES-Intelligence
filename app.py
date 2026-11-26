@@ -326,7 +326,7 @@ high_exp = int(integrated["combined_exposure"].isin(["High", "Very High"]).sum()
 unverified = int((facilities["coordinate_confidence"] == "Unverified").sum()) if "coordinate_confidence" in facilities else 0
 n_parishes = int(facilities["parish"].nunique()) if "parish" in facilities else 0
 
-# facility table enriched with exposure results
+
 fac = facilities.copy()
 if isinstance(exposure, pd.DataFrame) and not exposure.empty and "facility_id" in exposure:
     keep = [c for c in ["combined_exposure", "combined_exposure_score", "main_exposure_driver", "exposure_rank"]
@@ -395,13 +395,13 @@ with st.sidebar:
         kind = "primary" if st.session_state.ares_page == name else "secondary"
         try:
             st.button(name, key=f"nav_{name}", icon=icon, type=kind, on_click=set_page, args=(name,))
-        except TypeError:  # very old Streamlit without button icons
+        except TypeError:  
             st.button(name, key=f"nav_{name}", type=kind, on_click=set_page, args=(name,))
     st.markdown('<div style="height:4vh"></div>', unsafe_allow_html=True)
     st.markdown(H(f'''<div class="side-card"><div class="a">● DATA MODULES LOADED</div>
-    <div class="b">Last sync {loaded_at:%H:%M:%S} EST</div><div class="c">Research build v0.1</div></div>
+    <div class="b">Last sync {loaded_at:%H:%M:%S} EST</div><div class="c">Research build v0.7</div></div>
     <div class="side-help">{svg("help", 17)}Help &amp; documentation</div>
-    <div class="side-tag">Atmospheric Risk &amp;<br>Emergency System</div>'''), unsafe_allow_html=True)
+    <div class="side-tag">Atmospheric Risk &amp;Emergency System</div>'''), unsafe_allow_html=True)
 
 page = st.session_state.ares_page
 
@@ -409,11 +409,11 @@ page = st.session_state.ares_page
 # TOP BAR
 # ---------------------------------------------------------------------
 st.markdown(H(f'''<div class="topbar"><div class="tb-l"><div><div class="tb-k">WORKSPACE</div>
-<div class="tb-v">National operations</div></div><span class="env-pill">RESEARCH ENVIRONMENT</span></div>
+<div class="tb-v">National Operations</div></div><span class="env-pill">RESEARCH ENVIRONMENT</span></div>
 <div class="tb-r"><div class="chip">{FLAG}Jamaica <span style="color:#5E7390">⌄</span></div>
-<div class="search">{svg("search", 15)}Search intelligence…<kbd>⌘ K</kbd></div>
+<div class="search">{svg("search", 15)}Search ARES…<kbd>⌘ K</kbd></div>
 <div class="bell">{svg("bell", 20)}<i></i></div>
-<div class="user">{svg("user", 22)}<div><b>Duty analyst</b><small>Research team</small></div></div></div></div>'''),
+<div class="user">{svg("user", 22)}<div><b>Duty Analyst</b><small>Research Team</small></div></div></div></div>'''),
             unsafe_allow_html=True)
 
 
