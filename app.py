@@ -8,6 +8,7 @@ import folium
 import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
+from pathlib import Path
 
 from Modules.data_loader import load_facilities, update_facility_status
 from Modules.environmental_store import load_environmental_data
@@ -17,6 +18,10 @@ from Modules.infrastructure_vulnerability import assess_infrastructure_vulnerabi
 from Modules.risk_engine import assess_integrated_risk
 from Modules.explanations import add_assessment_explanations
 from Modules.alert_engine import generate_alerts
+from Modules.storm_intelligence_store import (
+    load_storm_events,
+    load_storm_track_points,
+)
 
 st.set_page_config(
     page_title="ARES Intelligence",
@@ -1222,6 +1227,209 @@ elif page == "Simulation Centre":
             else:
                 st.info("Set scenario parameters and select Run to display the screening context.")
     note("ARES will only display quantified impacts after a documented, validated model and defensible input evidence are implemented.")
+
+
+    st.divider()
+    page_header(
+        "Historical Storm Replay",
+        "Review recorded historical storm tracks and identify facilities with historical track exposure."
+    )
+
+    exposure_path = Path("Data/processed/ares_storm_exposure_results.csv")
+
+    if not exposure_path.exists():
+        st.error("Historical storm exposure results were not found.")
+    else:
+        exposure = pd.read_csv(exposure_path)
+
+        storms = load_storm_events()
+        if storms.empty:
+            st.warning("No historical storm events are available.")
+        else:
+            storm_options = storms[
+                ["storm_id", "storm_name", "season"]
+            ].drop_duplicates()
+
+            storm_options["display"] = (
+                storm_options["storm_name"].fillna("Unnamed storm")
+                + " ("
+                + storm_options["season"].astype(str)
+                + ") — "
+                + storm_options["storm_id"]
+            )
+
+            selected_display = st.selectbox(
+                "Select a historical storm",
+                storm_options["display"].tolist(),
+                key="historical_replay_storm"
+            )
+
+            selected_storm_id = storm_options.loc[
+                storm_options["display"] == selected_display,
+                "storm_id"
+            ].iloc[0]
+
+            storm_exposure = exposure[
+                exposure["storm_id"] == selected_storm_id
+            ].copy()
+
+            track = load_storm_track_points(selected_storm_id)
+
+            if storm_exposure.empty:
+                st.warning("No facility exposure records were found for this storm.")
+            else:
+                st.subheader("Historical exposure summary")
+
+                exposed = storm_exposure[
+                    storm_exposure["track_points_within_50km"].fillna(0) > 0
+                ].copy()
+
+                close_100 = storm_exposure[
+                    storm_exposure["track_points_within_100km"].fillna(0) > 0
+                ].copy()
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Facilities assessed", len(storm_exposure))
+                c2.metric("Within 50 km of track", len(exposed))
+                c3.metric("Within 100 km of track", len(close_100))
+
+                st.caption(
+                    "These are track-proximity screening results, not confirmed "
+                    "facility damage or measured facility-level wind conditions."
+                )
+
+                st.subheader("Facilities with closest historical approaches")
+
+                display_columns = [
+                    "facility_name",
+                    "sector",
+                    "parish",
+                    "closest_approach_km",
+                    "closest_approach_time_utc",
+                    "wind_at_closest_approach_kt",
+                    "track_points_within_50km",
+                    "max_wind_within_50km_kt",
+                ]
+
+                available_columns = [
+                    col for col in display_columns
+                    if col in storm_exposure.columns
+                ]
+
+                st.dataframe(
+                    storm_exposure[available_columns].sort_values(
+                        "closest_approach_km"
+                    ),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.subheader("Recorded storm track and facility locations")
+
+                if track.empty:
+                    st.warning("No track points were found for this storm.")
+                else:
+                    track_map = track.copy()
+                    track_map["latitude"] = pd.to_numeric(
+                        track_map["latitude"], errors="coerce"
+                    )
+                    track_map["longitude"] = pd.to_numeric(
+                        track_map["longitude"], errors="coerce"
+                    )
+                    track_map = track_map.dropna(
+                        subset=["latitude", "longitude"]
+                    )
+
+                    if track_map.empty:
+                        st.warning("The storm has no usable track coordinates.")
+                    else:
+                        center_lat = track_map["latitude"].mean()
+                        center_lon = track_map["longitude"].mean()
+
+                        replay_map = folium.Map(
+                            location=[center_lat, center_lon],
+                            zoom_start=5,
+                            tiles="OpenStreetMap",
+                            control_scale=True
+                        )
+
+                        track_coordinates = list(zip(
+                            track_map["latitude"],
+                            track_map["longitude"]
+                        ))
+
+                        folium.PolyLine(
+                            track_coordinates,
+                            color="red",
+                            weight=3,
+                            tooltip="Recorded historical storm track"
+                        ).add_to(replay_map)
+
+                        for _, point in track_map.iterrows():
+                            folium.CircleMarker(
+                                location=[
+                                    point["latitude"],
+                                    point["longitude"]
+                                ],
+                                radius=3,
+                                color="red",
+                                fill=True,
+                                fill_opacity=0.7,
+                                tooltip=str(
+                                    point.get("observation_time_utc", "")
+                                )
+                            ).add_to(replay_map)
+
+                        facility_locations = facilities.copy()
+                        facility_locations["latitude"] = pd.to_numeric(
+                            facility_locations["latitude"], errors="coerce"
+                        )
+                        facility_locations["longitude"] = pd.to_numeric(
+                            facility_locations["longitude"], errors="coerce"
+                        )
+
+                        facility_locations = facility_locations.dropna(
+                            subset=["latitude", "longitude"]
+                        )
+
+                        exposed_ids = set(
+                            exposed["ares_asset_id"].dropna().astype(str)
+                        )
+
+                        for _, facility in facility_locations.iterrows():
+                            asset_id = str(facility["ares_asset_id"])
+                            is_exposed = asset_id in exposed_ids
+
+                            folium.CircleMarker(
+                                location=[
+                                    facility["latitude"],
+                                    facility["longitude"]
+                                ],
+                                radius=7 if is_exposed else 4,
+                                color="#E85D5D" if is_exposed else "#269B75",
+                                fill=True,
+                                fill_opacity=0.85,
+                                tooltip=(
+                                    str(facility["facility_name"])
+                                    + (" — within 50 km of track" if is_exposed
+                                       else " — no track point within 50 km")
+                                )
+                            ).add_to(replay_map)
+
+                        st_folium(
+                            replay_map,
+                            use_container_width=True,
+                            height=550,
+                            key="historical_storm_replay_map"
+                        )
+
+                        st.caption(
+                            "Red line and points: recorded storm track. "
+                            "Red facility markers: at least one recorded track "
+                            "point within 50 km. Green markers: no recorded "
+                            "track point within 50 km."
+                        )
+
 
 elif page == "Alerts":
     page_header("Alerts & Advisories",

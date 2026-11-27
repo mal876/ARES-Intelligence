@@ -1,4 +1,3 @@
-
 from pathlib import Path
 import sqlite3
 import pandas as pd
@@ -7,8 +6,6 @@ import pandas as pd
 # =========================================================
 # DATABASE CONFIGURATION
 # =========================================================
-
-from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -23,7 +20,10 @@ DB_PATH = (
 def get_connection():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    return sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON")
+
+    return conn
 
 
 # =========================================================
@@ -274,7 +274,9 @@ def load_storm_track_points(storm_id=None):
     params = ()
 
     if storm_id:
-        query += " WHERE storm_id = ?"
+        query += """
+            WHERE storm_id = ?
+        """
         params = (storm_id,)
 
     query += """
@@ -361,7 +363,9 @@ def load_storm_hazard_observations(storm_id=None):
     params = ()
 
     if storm_id:
-        query += " WHERE storm_id = ?"
+        query += """
+            WHERE storm_id = ?
+        """
         params = (storm_id,)
 
     query += """
@@ -414,3 +418,4 @@ if __name__ == "__main__":
     print("ARES Storm Intelligence database initialised.")
 
     print(get_storm_database_summary())
+
