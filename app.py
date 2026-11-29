@@ -10,6 +10,13 @@ import streamlit as st
 from streamlit_folium import st_folium
 from pathlib import Path
 
+from Modules.alert_management import (
+    sync_generated_alerts,
+    get_managed_alerts,
+    update_alert,
+    get_alert_history,
+)
+
 from Modules.data_loader import load_facilities, update_facility_status
 from Modules.environmental_store import load_environmental_data
 from Modules.environmental_indicators import get_latest_facility_indicators
@@ -1340,6 +1347,16 @@ elif page == "Simulation Centre":
                         subset=["latitude", "longitude"]
                     )
 
+                    track_map["observation_time_utc"] = pd.to_datetime(
+                        track_map["observation_time_utc"],
+                        errors="coerce",
+                        utc=True
+                    )
+
+                    track_map = track_map.sort_values(
+                        "observation_time_utc"
+                    ).reset_index(drop=True)
+
                     if track_map.empty:
                         st.warning("The storm has no usable track coordinates.")
                     else:
@@ -1353,32 +1370,72 @@ elif page == "Simulation Centre":
                             control_scale=True
                         )
 
+                        
                         track_coordinates = list(zip(
                             track_map["latitude"],
                             track_map["longitude"]
                         ))
 
-                        folium.PolyLine(
-                            track_coordinates,
-                            color="red",
-                            weight=3,
-                            tooltip="Recorded historical storm track"
+                        if len(track_map) > 1:
+                            replay_index = st.slider(
+                                "Storm timeline — observation point",
+                                min_value=0,
+                                max_value=len(track_map) - 1,
+                                value=len(track_map) - 1,
+                                key=f"storm_replay_index_{selected_storm_id}"
+                            )
+                        else:
+                            replay_index = 0
+
+                        current_point = track_map.iloc[replay_index]
+
+                        observation_time = current_point["observation_time_utc"]
+                        wind_kt = current_point.get(
+                            "maximum_sustained_wind_kt"
+                        )
+
+                        time_text = (
+                            observation_time.strftime("%Y-%m-%d %H:%M UTC")
+                            if pd.notna(observation_time)
+                            else "Time unavailable"
+                        )
+
+                        wind_text = (
+                            f"{float(wind_kt):.0f} kt"
+                            if pd.notna(wind_kt)
+                            else "Not recorded"
+                        )
+
+                        st.caption(
+                            f"Observation {replay_index + 1} of {len(track_map)}"
+                            f" · {time_text} · Recorded track wind: {wind_text}"
+                        )
+
+                        visible_track = track_coordinates[:replay_index + 1]
+
+                        if len(visible_track) >= 2:
+                            folium.PolyLine(
+                                visible_track,
+                                color="red",
+                                weight=3,
+                                tooltip="Historical storm track"
+                            ).add_to(replay_map)
+
+                        folium.CircleMarker(
+                            location=[
+                                current_point["latitude"],
+                                current_point["longitude"]
+                            ],
+                            radius=9,
+                            color="darkred",
+                            fill=True,
+                            fill_color="red",
+                            fill_opacity=1,
+                            tooltip=f"{time_text} | Wind: {wind_text}"
                         ).add_to(replay_map)
 
-                        for _, point in track_map.iterrows():
-                            folium.CircleMarker(
-                                location=[
-                                    point["latitude"],
-                                    point["longitude"]
-                                ],
-                                radius=3,
-                                color="red",
-                                fill=True,
-                                fill_opacity=0.7,
-                                tooltip=str(
-                                    point.get("observation_time_utc", "")
-                                )
-                            ).add_to(replay_map)
+
+                       
 
                         facility_locations = facilities.copy()
                         facility_locations["latitude"] = pd.to_numeric(
@@ -1431,22 +1488,404 @@ elif page == "Simulation Centre":
                         )
 
 
+
 elif page == "Alerts":
-    page_header("Alerts & Advisories",
-                "System-generated environmental exposure and evidence-quality advisories. Analyst review is required.")
-    if alerts.empty:
+
+    page_header(
+        "Alerts & Advisories",
+        "ARES alert monitoring, investigation and management centre."
+    )
+
+    # --------------------------------------------------
+    # SYNC GENERATED ALERTS
+    # --------------------------------------------------
+
+    sync_generated_alerts(alerts)
+
+    # --------------------------------------------------
+    # LOAD MANAGED ALERTS
+    # --------------------------------------------------
+
+    managed_alerts = get_managed_alerts()
+
+    if not managed_alerts:
+
         st.success("No alerts currently generated.")
+
     else:
-        shown = alerts
-        if "priority" in alerts:
-            level = st.selectbox("Priority", ["All"] + sorted(alerts["priority"].dropna().astype(str).unique()))
-            shown = alerts if level == "All" else alerts[alerts.priority.astype(str) == level]
-        box = card("alerts_all", "Generated advisories", right=f"{len(shown)} shown of {n_alerts}")
-        box.markdown(alerts_html(limit=6), unsafe_allow_html=True)
-        with box:
-            show_df(shown)
-    note("An environmental exposure advisory is not a confirmed incident. Operational alerts are generated only from explicit "
-         "Degraded or Offline records; Unknown status is not treated as an outage.")
+
+        alert_df = pd.DataFrame(managed_alerts)
+
+        # --------------------------------------------------
+        # ALERT SUMMARY
+        # --------------------------------------------------
+
+        total = len(alert_df)
+
+        new_count = (alert_df["status"] == "New").sum()
+
+        acknowledged_count = (
+            alert_df["status"] == "Acknowledged"
+        ).sum()
+
+        investigation_count = (
+            alert_df["status"] == "Under Investigation"
+        ).sum()
+
+        resolved_count = (
+            alert_df["status"] == "Resolved"
+        ).sum()
+
+        critical_count = (
+            alert_df["priority"] == "Critical"
+        ).sum()
+
+        warning_count = (
+            alert_df["priority"] == "Warning"
+        ).sum()
+
+        st.subheader("Alert Management Overview")
+
+        metric_columns = st.columns(3)
+
+        metric_columns[0].metric(
+            "Total Alerts",
+            total
+        )
+
+        metric_columns[1].metric(
+            "New Alerts",
+            new_count
+        )
+
+        metric_columns[2].metric(
+            "Under Investigation",
+            investigation_count
+        )
+
+        metric_columns = st.columns(3)
+
+        metric_columns[0].metric(
+            "Acknowledged",
+            acknowledged_count
+        )
+
+        metric_columns[1].metric(
+            "Resolved",
+            resolved_count
+        )
+
+        metric_columns[2].metric(
+            "Critical / Warning",
+            f"{critical_count} / {warning_count}"
+        )
+
+        st.divider()
+
+        # --------------------------------------------------
+        # FILTERS
+        # --------------------------------------------------
+
+        st.subheader("Generated and Managed Alerts")
+
+        filter_columns = st.columns(2)
+
+        with filter_columns[0]:
+
+            selected_status = st.selectbox(
+                "Filter by status",
+                [
+                    "All",
+                    "New",
+                    "Acknowledged",
+                    "Under Investigation",
+                    "Resolved",
+                ],
+                key="ares_alert_status_filter",
+            )
+
+        with filter_columns[1]:
+
+            selected_priority = st.selectbox(
+                "Filter by priority",
+                [
+                    "All",
+                    "Critical",
+                    "Warning",
+                    "Advisory",
+                    "Information",
+                ],
+                key="ares_alert_priority_filter",
+            )
+
+        shown = alert_df.copy()
+
+        if selected_status != "All":
+
+            shown = shown[
+                shown["status"] == selected_status
+            ]
+
+        if selected_priority != "All":
+
+            shown = shown[
+                shown["priority"] == selected_priority
+            ]
+
+        st.caption(
+            f"Showing {len(shown)} of {total} managed alerts."
+        )
+
+        # --------------------------------------------------
+        # ALERT TABLE
+        # --------------------------------------------------
+
+        display_columns = [
+            "ares_asset_id",
+            "facility_name",
+            "alert_type",
+            "priority",
+            "status",
+            "assigned_to",
+            "assessment_date",
+        ]
+
+        display_columns = [
+            column for column in display_columns
+            if column in shown.columns
+        ]
+
+        st.dataframe(
+            shown[display_columns],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.divider()
+
+        # --------------------------------------------------
+        # INDIVIDUAL ALERT MANAGEMENT
+        # --------------------------------------------------
+
+        st.subheader("Manage Individual Alert")
+
+        if not shown.empty:
+
+            alert_options = {}
+
+            for _, row in shown.iterrows():
+
+                label = (
+                    f"{row['facility_name']} | "
+                    f"{row['alert_type']} | "
+                    f"{row['priority']} | "
+                    f"{row['status']}"
+                )
+
+                alert_options[label] = row["alert_id"]
+
+            selected_alert_label = st.selectbox(
+                "Select an alert",
+                list(alert_options.keys()),
+                key="ares_selected_managed_alert",
+            )
+
+            selected_alert_id = alert_options[
+                selected_alert_label
+            ]
+
+            selected_alert = next(
+                item for item in managed_alerts
+                if item["alert_id"] == selected_alert_id
+            )
+
+            st.markdown(
+                f"**Facility:** {selected_alert['facility_name']}"
+            )
+
+            st.markdown(
+                f"**Alert:** {selected_alert['alert_type']}"
+            )
+
+            st.markdown(
+                f"**Message:** {selected_alert['message']}"
+            )
+
+            st.markdown(
+                f"**Explanation:** {selected_alert['explanation']}"
+            )
+
+            st.markdown(
+                f"**Assessment date:** "
+                f"{selected_alert['assessment_date']}"
+            )
+
+            st.markdown(
+                f"**Current status:** "
+                f"{selected_alert['status']}"
+            )
+
+            st.markdown(
+                f"**Current priority:** "
+                f"{selected_alert['priority']}"
+            )
+
+            st.divider()
+
+            # --------------------------------------------------
+            # UPDATE FORM
+            # --------------------------------------------------
+
+            with st.form(
+                key=f"ares_alert_update_{selected_alert_id}"
+            ):
+
+                st.markdown("### Update Alert")
+
+                status_options = [
+                    "New",
+                    "Acknowledged",
+                    "Under Investigation",
+                    "Resolved",
+                ]
+
+                priority_options = [
+                    "Information",
+                    "Advisory",
+                    "Warning",
+                    "Critical",
+                ]
+
+                current_status = selected_alert["status"]
+
+                current_priority = selected_alert["priority"]
+
+                new_status = st.selectbox(
+                    "Alert status",
+                    status_options,
+                    index=(
+                        status_options.index(current_status)
+                        if current_status in status_options
+                        else 0
+                    ),
+                )
+
+                new_priority = st.selectbox(
+                    "Alert priority",
+                    priority_options,
+                    index=(
+                        priority_options.index(current_priority)
+                        if current_priority in priority_options
+                        else 0
+                    ),
+                )
+
+                current_assignee = (
+                    selected_alert.get("assigned_to") or ""
+                )
+
+                assigned_to = st.text_input(
+                    "Assign to analyst or team",
+                    value=current_assignee,
+                )
+
+                investigation_notes = st.text_area(
+                    "Investigation notes",
+                    placeholder=(
+                        "Enter verification findings, "
+                        "actions taken or investigation updates..."
+                    ),
+                )
+
+                submitted = st.form_submit_button(
+                    "Save Alert Updates",
+                    use_container_width=True,
+                )
+
+                if submitted:
+
+                    try:
+
+                        update_alert(
+                            alert_id=selected_alert_id,
+                            status=new_status,
+                            assigned_to=assigned_to,
+                            priority=new_priority,
+                            notes=investigation_notes,
+                            performed_by="ARES Analyst",
+                        )
+
+                        st.success(
+                            "Alert management record updated successfully."
+                        )
+
+                        st.rerun()
+
+                    except Exception as error:
+
+                        st.error(
+                            f"Unable to update alert: {error}"
+                        )
+
+            # --------------------------------------------------
+            # ALERT HISTORY
+            # --------------------------------------------------
+
+            st.divider()
+
+            st.markdown("### Alert Investigation History")
+
+            history = get_alert_history(
+                selected_alert_id
+            )
+
+            if history:
+
+                history_df = pd.DataFrame(history)
+
+                history_columns = [
+                    "action",
+                    "previous_value",
+                    "new_value",
+                    "notes",
+                    "performed_by",
+                    "created_at_utc",
+                ]
+
+                history_columns = [
+                    column for column in history_columns
+                    if column in history_df.columns
+                ]
+
+                st.dataframe(
+                    history_df[history_columns],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            else:
+
+                st.info(
+                    "No management history recorded yet."
+                )
+
+        else:
+
+            st.info(
+                "No alerts match the selected filters."
+            )
+
+    # --------------------------------------------------
+    # OPERATIONAL DISCLAIMER
+    # --------------------------------------------------
+
+    note(
+        "An environmental exposure advisory is not a confirmed incident. "
+        "Operational alerts are generated only from explicit Degraded "
+        "or Offline records. Unknown status is not treated as an outage. "
+        "Analyst verification is required before operational decisions."
+    )
+
 
 elif page == "Reports":
     page_header("Reports & Data Exports", "Download current platform datasets for analyst review and further validation.")

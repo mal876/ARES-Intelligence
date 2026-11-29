@@ -8,6 +8,7 @@ from Modules.exposure_assessment import assess_facility_exposure
 from Modules.infrastructure_vulnerability import (
     assess_infrastructure_vulnerability,
 )
+from Modules.master_asset_store import load_master_assets
 
 
 DB_PATH = (
@@ -16,6 +17,20 @@ DB_PATH = (
     / "processed"
     / "ares_environmental.db"
 )
+
+
+def normalize_facility_id(value):
+    """Convert legacy JAM IDs to the official ARES asset ID format."""
+
+    if pd.isna(value):
+        return None
+
+    value = str(value).strip()
+
+    if value.startswith("JAM-"):
+        return "ARES-" + value
+
+    return value
 
 
 def load_historical_context():
@@ -78,7 +93,6 @@ def add_historical_context(integrated):
             == str(sector).strip()
         ]
 
-        # Include national records and records for this parish.
         if pd.notna(parish):
             matches = matches[
                 matches["parish"].isna()
@@ -93,10 +107,9 @@ def add_historical_context(integrated):
         if matches.empty:
             continue
 
-        events = (
-            matches[["event_name", "event_year"]]
-            .drop_duplicates()
-        )
+        events = matches[
+            ["event_name", "event_year"]
+        ].drop_duplicates()
 
         event_names = []
 
@@ -129,9 +142,90 @@ def _empty_assessment(columns=None):
     return pd.DataFrame(columns=columns)
 
 
+def add_master_asset_details(integrated):
+    """Attach authoritative master asset details to every assessment."""
+
+    integrated = integrated.copy()
+
+    if integrated.empty:
+        return integrated
+
+    assets = load_master_assets()
+
+    if assets is None or assets.empty:
+        raise ValueError("Master asset database contains no facilities.")
+
+    if "ares_asset_id" not in assets.columns:
+        raise ValueError("Master assets are missing ares_asset_id.")
+
+    if "facility_id" not in integrated.columns:
+        raise ValueError("Integrated assessment is missing facility_id.")
+
+    assets = assets.copy()
+
+    assets["ares_asset_id"] = (
+        assets["ares_asset_id"].astype(str).str.strip()
+    )
+
+    if assets["ares_asset_id"].duplicated().any():
+        raise ValueError("Master asset database contains duplicate asset IDs.")
+
+    integrated["facility_id"] = (
+        integrated["facility_id"].astype(str).str.strip()
+    )
+
+    # Create matching keys without changing the original facility IDs.
+    integrated["_asset_match_id"] = (
+        integrated["facility_id"].apply(normalize_facility_id)
+    )
+
+    assets["_asset_match_id"] = assets["ares_asset_id"]
+
+    # Bring in the authoritative master asset information.
+    integrated = integrated.merge(
+        assets.drop(columns=["ares_asset_id"]),
+        on="_asset_match_id",
+        how="left",
+        suffixes=("", "_master"),
+        validate="many_to_one",
+    )
+
+    # Where exposure data already has a column, fill missing values
+    # from the corresponding master asset column.
+    for column in assets.columns:
+        if column in ("_asset_match_id", "ares_asset_id"):
+            continue
+
+        master_column = f"{column}_master"
+
+        if master_column in integrated.columns:
+            if column not in integrated.columns:
+                integrated[column] = integrated[master_column]
+            else:
+                integrated[column] = integrated[column].combine_first(
+                    integrated[master_column]
+                )
+
+            integrated = integrated.drop(columns=[master_column])
+
+    # Always use the official master asset identifier.
+    asset_lookup = assets.set_index("_asset_match_id")["ares_asset_id"]
+
+    integrated["ares_asset_id"] = (
+        integrated["_asset_match_id"].map(asset_lookup)
+    )
+
+    integrated = integrated.drop(columns=["_asset_match_id"])
+
+    return integrated
+
+
 def assess_integrated_risk(exposure=None, vulnerability=None):
     """
     Combine exposure, vulnerability and historical context.
+
+    Vulnerability is facility-level evidence and does not require
+    a matching environmental observation date.
 
     Historical records provide context only.
     No validated combined risk score is currently calculated.
@@ -143,7 +237,6 @@ def assess_integrated_risk(exposure=None, vulnerability=None):
     if vulnerability is None:
         vulnerability = assess_infrastructure_vulnerability()
 
-    # Handle empty assessment results without breaking the dashboard.
     if exposure is None:
         exposure = _empty_assessment()
 
@@ -168,28 +261,44 @@ def assess_integrated_risk(exposure=None, vulnerability=None):
     if "facility_id" not in vulnerability.columns:
         raise ValueError("Vulnerability data is missing facility_id.")
 
-    # Remove null identifiers before joining.
     exposure = exposure.dropna(subset=["facility_id"]).copy()
     vulnerability = vulnerability.dropna(subset=["facility_id"]).copy()
 
-    if exposure["facility_id"].duplicated().any():
+    # Normalize IDs in temporary columns for matching.
+    exposure["_asset_match_id"] = (
+        exposure["facility_id"].apply(normalize_facility_id)
+    )
+
+    vulnerability["_asset_match_id"] = (
+        vulnerability["facility_id"].apply(normalize_facility_id)
+    )
+
+    if exposure.duplicated(
+        ["facility_id", "date"]
+    ).any() if "date" in exposure.columns else exposure["facility_id"].duplicated().any():
         raise ValueError(
-            "Exposure data contains duplicate facility IDs."
+            "Exposure data contains duplicate facility assessment records."
         )
 
-    if vulnerability["facility_id"].duplicated().any():
+    if vulnerability["_asset_match_id"].duplicated().any():
         raise ValueError(
-            "Vulnerability data contains duplicate facility IDs."
+            "Vulnerability data contains duplicate facility records."
         )
 
-    # Merge using the shared JAM-### facility identifiers.
+    # Vulnerability is one record per facility.
+    # Attach it to every dated exposure record for that facility.
+    vulnerability_for_merge = vulnerability.drop(
+        columns=["facility_id"],
+        errors="ignore",
+    )
+
     integrated = exposure.merge(
-        vulnerability,
-        on="facility_id",
-        how="outer",
+        vulnerability_for_merge,
+        on="_asset_match_id",
+        how="left",
         suffixes=("_exposure", "_vulnerability"),
         indicator=True,
-        validate="one_to_one",
+        validate="many_to_one",
     )
 
     coverage_map = {
@@ -209,9 +318,7 @@ def assess_integrated_risk(exposure=None, vulnerability=None):
         evidence = row.get("vulnerability_evidence_status")
 
         if pd.isna(evidence) or evidence != "Complete":
-            return (
-                "Preliminary - vulnerability evidence incomplete"
-            )
+            return "Preliminary - vulnerability evidence incomplete"
 
         return "Evidence complete - risk methodology required"
 
@@ -220,7 +327,6 @@ def assess_integrated_risk(exposure=None, vulnerability=None):
         axis=1,
     )
 
-    # Deliberately uncalculated until a validated combined methodology exists.
     integrated["combined_risk_score"] = pd.NA
 
     integrated["assessment_basis"] = (
@@ -229,7 +335,12 @@ def assess_integrated_risk(exposure=None, vulnerability=None):
         "context only. No validated combined risk score is calculated."
     )
 
-    integrated = integrated.drop(columns=["_merge"])
+    integrated = integrated.drop(
+        columns=["_merge", "_asset_match_id"]
+    )
+
+    # Restore authoritative master asset details.
+    integrated = add_master_asset_details(integrated)
 
     # Attach historical context without influencing assessment scores.
     integrated = add_historical_context(integrated)
@@ -249,7 +360,7 @@ if __name__ == "__main__":
     print("\nARES INTEGRATED RISK ASSESSMENT")
     print("--------------------------------")
 
-    print("FACILITIES INTEGRATED:", len(results))
+    print("ASSESSMENT RECORDS:", len(results))
 
     if results.empty:
         print("No assessment records are currently available.")
@@ -257,6 +368,9 @@ if __name__ == "__main__":
     else:
         display_columns = [
             "facility_id",
+            "ares_asset_id",
+            "facility_name",
+            "date",
             "assessment_coverage",
             "integrated_assessment_status",
             "historical_evidence_count",
@@ -289,6 +403,12 @@ if __name__ == "__main__":
             .value_counts(dropna=False)
             .to_string()
         )
+
+        print("\nMISSING FACILITY NAMES:")
+        print(results["facility_name"].isna().sum())
+
+        print("\nUNIQUE MASTER ASSETS:")
+        print(results["ares_asset_id"].nunique())
 
         print("\nCOMBINED RISK SCORE:")
         print("Not calculated - validated methodology required.")

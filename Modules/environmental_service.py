@@ -17,11 +17,29 @@ def get_facility_environmental_data(
 
     Facilities with identical coordinates share one API request.
 
+    Supports both:
+        facility_id
+        ares_asset_id
+
     Returns:
         environmental_data: Combined observations.
         failures: Facilities whose retrieval failed.
     """
 
+    # Work on a copy so the master asset register is not modified
+    facilities = facilities.copy()
+
+    # Map the ARES master asset ID to the environmental service ID
+    if "facility_id" not in facilities.columns:
+        if "ares_asset_id" in facilities.columns:
+            facilities["facility_id"] = facilities["ares_asset_id"]
+        else:
+            raise ValueError(
+                "Facility data requires facility_id "
+                "or ares_asset_id."
+            )
+
+    # Validate required columns
     required_columns = [
         "facility_id",
         "latitude",
@@ -29,7 +47,8 @@ def get_facility_environmental_data(
     ]
 
     missing = [
-        column for column in required_columns
+        column
+        for column in required_columns
         if column not in facilities.columns
     ]
 
@@ -38,39 +57,46 @@ def get_facility_environmental_data(
             f"Facility data is missing columns: {missing}"
         )
 
-    data = facilities.copy()
-
-    data["latitude"] = pd.to_numeric(
-        data["latitude"], errors="coerce"
+    # Convert coordinates to numeric values
+    facilities["latitude"] = pd.to_numeric(
+        facilities["latitude"],
+        errors="coerce",
     )
 
-    data["longitude"] = pd.to_numeric(
-        data["longitude"], errors="coerce"
+    facilities["longitude"] = pd.to_numeric(
+        facilities["longitude"],
+        errors="coerce",
     )
 
-    valid = data.dropna(
+    # Separate facilities with valid and invalid coordinates
+    valid = facilities.dropna(
         subset=["latitude", "longitude"]
     ).copy()
 
-    invalid = data[
-        data["latitude"].isna()
-        | data["longitude"].isna()
-    ]
+    invalid = facilities[
+        facilities["latitude"].isna()
+        | facilities["longitude"].isna()
+    ].copy()
 
     results = []
     failures = []
     coordinate_cache = {}
 
+    # Retrieve environmental data
     for _, facility in valid.iterrows():
 
         facility_id = facility["facility_id"]
         latitude = float(facility["latitude"])
         longitude = float(facility["longitude"])
 
-        coordinate_key = (latitude, longitude)
+        coordinate_key = (
+            latitude,
+            longitude,
+        )
 
         try:
 
+            # Request data once for each unique coordinate
             if coordinate_key not in coordinate_cache:
 
                 if coordinate_cache:
@@ -87,6 +113,7 @@ def get_facility_environmental_data(
             else:
                 weather = coordinate_cache[coordinate_key]
 
+            # Attach facility information to observations
             facility_weather = weather.copy()
 
             facility_weather["facility_id"] = facility_id
@@ -104,6 +131,7 @@ def get_facility_environmental_data(
                 "error": str(error),
             })
 
+    # Record facilities with missing or invalid coordinates
     for _, facility in invalid.iterrows():
 
         failures.append({
@@ -113,6 +141,7 @@ def get_facility_environmental_data(
             "error": "Missing or invalid coordinates",
         })
 
+    # Combine retrieved observations
     if results:
         environmental_data = pd.concat(
             results,
@@ -121,7 +150,15 @@ def get_facility_environmental_data(
     else:
         environmental_data = pd.DataFrame()
 
-    failures_df = pd.DataFrame(failures)
+    failures_df = pd.DataFrame(
+        failures,
+        columns=[
+            "facility_id",
+            "latitude",
+            "longitude",
+            "error",
+        ],
+    )
 
     return environmental_data, failures_df
 
@@ -134,7 +171,10 @@ def update_environmental_database(
     """
     Retrieve environmental data and save it to SQLite.
 
-    Returns a summary of the update operation.
+    Returns:
+        summary: Update statistics.
+        environmental_data: Retrieved observations.
+        failures: Facilities whose retrieval failed.
     """
 
     environmental_data, failures = (
@@ -147,10 +187,16 @@ def update_environmental_database(
 
     saved_records = 0
 
+    # Save retrieved observations
     if not environmental_data.empty:
+
         saved_records = save_environmental_data(
             environmental_data
         )
+
+        # Handle stores that return None after saving
+        if saved_records is None:
+            saved_records = len(environmental_data)
 
     summary = {
         "facilities_requested": len(facilities),
@@ -164,16 +210,16 @@ def update_environmental_database(
 
 if __name__ == "__main__":
 
-    from Modules.data_loader import load_facilities
+    from Modules.master_asset_store import load_master_assets
     from Modules.environmental_store import load_environmental_data
 
     print("=" * 55)
     print("ARES — ENVIRONMENTAL DATABASE UPDATE")
     print("=" * 55)
 
-    facilities = load_facilities()
+    facilities = load_master_assets()
 
-   
+    # Test with three facilities first
     test_facilities = facilities.head(3)
 
     print(
@@ -212,4 +258,3 @@ if __name__ == "__main__":
     )
 
     print("\nENVIRONMENTAL DATABASE UPDATE COMPLETE.")
-

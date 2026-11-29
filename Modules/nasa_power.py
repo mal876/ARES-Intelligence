@@ -1,5 +1,4 @@
-
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import requests
@@ -32,12 +31,12 @@ def fetch_nasa_power_daily(
     lookback_days=14,
 ):
     """
-    Retrieve daily meteorological data from NASA POWER.
+    Retrieve daily meteorological observations from NASA POWER.
 
-    If no dates are supplied, automatically retrieves a rolling
-    window ending today to find the latest available observations.
-
-    For historical retrieval, supply both start_date and end_date.
+    Records both:
+    - Observation dates: when measurements occurred.
+    - Retrieval timestamp: when ARES downloaded the data.
+    - Latest available date: latest usable observation returned.
 
     Returns:
         DataFrame containing daily environmental observations.
@@ -63,18 +62,24 @@ def fetch_nasa_power_daily(
 
     elif start_date is not None and end_date is not None:
 
-        start = datetime.strptime(
-            start_date, "%Y-%m-%d"
-        ).date()
+        try:
+            start = datetime.strptime(
+                start_date, "%Y-%m-%d"
+            ).date()
 
-        end = datetime.strptime(
-            end_date, "%Y-%m-%d"
-        ).date()
+            end = datetime.strptime(
+                end_date, "%Y-%m-%d"
+            ).date()
+
+        except ValueError as error:
+            raise ValueError(
+                "Dates must use YYYY-MM-DD format."
+            ) from error
 
     else:
         raise ValueError(
             "Provide both start_date and end_date, "
-            "or leave both empty for latest available data."
+            "or leave both empty."
         )
 
     if start > end:
@@ -83,7 +88,7 @@ def fetch_nasa_power_daily(
     if end > date.today():
         raise ValueError("End date cannot be in the future.")
 
-    # NASA POWER request
+    # Prepare NASA POWER request
     params = {
         "parameters": ",".join(PARAMETERS),
         "community": "RE",
@@ -94,6 +99,11 @@ def fetch_nasa_power_daily(
         "format": "JSON",
         "time-standard": "UTC",
     }
+
+    # Record actual retrieval time
+    retrieved_at_utc = datetime.now(
+        timezone.utc
+    ).isoformat()
 
     try:
         response = requests.get(
@@ -121,7 +131,7 @@ def fetch_nasa_power_daily(
 
     except (KeyError, TypeError) as error:
         raise RuntimeError(
-            f"Unexpected NASA POWER response: {payload}"
+            "Unexpected NASA POWER response structure."
         ) from error
 
     if not parameter_data:
@@ -131,29 +141,43 @@ def fetch_nasa_power_daily(
 
     df = pd.DataFrame(parameter_data)
 
+    if df.empty:
+        raise RuntimeError(
+            "NASA POWER returned an empty dataset."
+        )
+
     df.index.name = "date"
     df = df.reset_index()
 
-    # Convert dates
+    # Convert observation dates
     df["date"] = pd.to_datetime(
         df["date"],
         format="%Y%m%d",
         errors="coerce",
     )
 
-    # Convert missing-value indicators
+    df = df.dropna(subset=["date"]).copy()
+
+    # Convert environmental measurements
     for parameter in PARAMETERS:
+
+        if parameter not in df.columns:
+            raise RuntimeError(
+                f"NASA POWER response is missing {parameter}."
+            )
+
         df[parameter] = pd.to_numeric(
             df[parameter],
             errors="coerce",
         )
 
+        # NASA POWER missing-value indicator
         df[parameter] = df[parameter].replace(
             -999,
             float("nan"),
         )
 
-    # Remove rows where every requested parameter is missing
+    # Remove dates where every requested parameter is missing
     df = df.dropna(
         subset=PARAMETERS,
         how="all",
@@ -165,22 +189,40 @@ def fetch_nasa_power_daily(
             "for the requested date range."
         )
 
+    # Sort observations chronologically
+    df = df.sort_values("date").reset_index(drop=True)
+
     # Rename environmental variables
     df = df.rename(columns=COLUMN_NAMES)
 
-    # Record retrieval metadata
+    # Determine actual observation coverage
+    latest_available_date = (
+        df["date"].max().strftime("%Y-%m-%d")
+    )
+
+    earliest_available_date = (
+        df["date"].min().strftime("%Y-%m-%d")
+    )
+
+    # Store retrieval and observation metadata
     df.attrs["source"] = "NASA POWER"
     df.attrs["latitude"] = latitude
     df.attrs["longitude"] = longitude
+
     df.attrs["requested_start"] = start.isoformat()
     df.attrs["requested_end"] = end.isoformat()
-    df.attrs["retrieved_at_utc"] = (
-        datetime.utcnow().isoformat()
-    )
+
+    df.attrs["retrieved_at_utc"] = retrieved_at_utc
 
     df.attrs["latest_available_date"] = (
-        df["date"].max().strftime("%Y-%m-%d")
+        latest_available_date
     )
+
+    df.attrs["earliest_available_date"] = (
+        earliest_available_date
+    )
+
+    df.attrs["observation_count"] = len(df)
 
     return df
 
@@ -191,8 +233,8 @@ def get_latest_nasa_power_data(
     lookback_days=14,
 ):
     """
-    Convenience function for retrieving the latest available
-    NASA POWER observations.
+    Retrieve the latest available NASA POWER observations
+    within the requested rolling date window.
     """
 
     return fetch_nasa_power_daily(
@@ -210,21 +252,38 @@ if __name__ == "__main__":
 
     print("\nRequesting latest available observations...")
 
-    weather = get_latest_nasa_power_data(
-        latitude=18.0179,
-        longitude=-76.8099,
-    )
+    try:
 
-    print("\nLATEST AVAILABLE DATE:")
-    print(weather.attrs["latest_available_date"])
+        weather = get_latest_nasa_power_data(
+            latitude=18.0179,
+            longitude=-76.8099,
+        )
 
-    print("\nOBSERVATIONS:")
-    print(weather.to_string(index=False))
+        print("\nOBSERVATION COVERAGE:")
+        print(
+            "Earliest:",
+            weather.attrs["earliest_available_date"],
+        )
+        print(
+            "Latest:",
+            weather.attrs["latest_available_date"],
+        )
 
-    print("\nDATA SOURCE:")
-    print(weather.attrs["source"])
+        print("\nRETRIEVAL TIME:")
+        print(weather.attrs["retrieved_at_utc"])
 
-    print("\nRECORDS RETRIEVED:")
-    print(len(weather))
+        print("\nDATA SOURCE:")
+        print(weather.attrs["source"])
 
-    print("\nCONNECTION SUCCESSFUL.")
+        print("\nRECORDS RETRIEVED:")
+        print(len(weather))
+
+        print("\nOBSERVATIONS:")
+        print(weather.to_string(index=False))
+
+        print("\nCONNECTION SUCCESSFUL.")
+
+    except Exception as error:
+
+        print("\nNASA POWER RETRIEVAL FAILED:")
+        print(error)
