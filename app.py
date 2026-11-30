@@ -29,6 +29,16 @@ from Modules.storm_intelligence_store import (
     load_storm_events,
     load_storm_track_points,
 )
+from Modules.ares_ai_data import get_facility_ai_evidence
+from Modules.ares_intelligence_service import generate_facility_intelligence
+from Modules.ares_jamaica_weather import (
+    PARISHES as JAMAICA_PARISHES,
+    fetch_jamaica_weather,
+    fetch_parish_historical_weather,
+    official_alerts_status,
+    clear_weather_cache,
+    weather_description,
+)
 
 st.set_page_config(
     page_title="ARES Intelligence",
@@ -56,9 +66,10 @@ RAIN_BINS = [(1, "#6F8AA6", "< 1 mm"), (5, "#4FA3E0", "1-5"), (15, "#2F7FE6", "5
 GREY = "#7F93AA"
 MODES = ["All Intelligence", "Weather", "Operations", "Predictive Risk"]
 PAGES = ["Overview", "Intelligence Map", "Weather", "Infrastructure", "Risk Assessment",
-         "Simulation Centre", "Alerts", "Reports"]
+         "AI Intelligence", "Simulation Centre", "Alerts", "Reports"]
 NAV_ICONS = [":material/grid_view:", ":material/map:", ":material/cloud:", ":material/apartment:",
-             ":material/warning:", ":material/science:", ":material/notifications:", ":material/description:"]
+             ":material/warning:", ":material/psychology:", ":material/science:",
+             ":material/notifications:", ":material/description:"]
 
 ICONS = {
     "building": '<path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4M10 10h4M10 14h4M10 18h4"/>',
@@ -319,6 +330,35 @@ def load_ares_data():
     return facilities, integrated, alerts, environmental, indicators, exposure, vulnerability, datetime.now(JM_TZ)
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def load_jamaica_weather(forecast_days=7):
+    return fetch_jamaica_weather(forecast_days=forecast_days, cache_minutes=15)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_parish_weather_history(parish, start_date, end_date):
+    return fetch_parish_historical_weather(parish, start_date, end_date, cache_hours=24)
+
+
+def next_24_hour_slice(hourly, current):
+    times = list(hourly.get("time", []))
+    start = 0
+    current_time = current.get("time")
+    if current_time and times:
+        # Open-Meteo may represent local timestamps with or without an offset.
+        # Compare the local date/hour portion so the next-24h window is stable.
+        target = str(current_time)[:16]
+        try:
+            start = next(i for i, value in enumerate(times) if str(value)[:16] == target)
+        except StopIteration:
+            try:
+                start = next(i for i, value in enumerate(times) if str(value)[:16] >= target)
+            except StopIteration:
+                start = 0
+    end = min(start + 24, len(times))
+    return start, end
+
+
 try:
     (facilities, integrated, alerts, environmental, indicators,
      exposure, vulnerability, loaded_at) = load_ares_data()
@@ -571,42 +611,49 @@ def facility_panel_html(fid):
 
 
 def weather_card_body():
-    if env.empty or "facility_id" not in env:
-        note("No environmental observations are stored yet.")
+    weather = load_jamaica_weather(7)
+    if weather.get("status") not in {"ok", "partial"} or not weather.get("parishes"):
+        note("Live parish weather is temporarily unavailable. NASA POWER history remains on the Weather page.")
+        if weather.get("errors"):
+            st.caption(str(weather["errors"][0]))
         return
-    envf = env.merge(facilities[["facility_id", "parish"]], on="facility_id", how="left")
-    options = sorted(envf["parish"].dropna().astype(str).unique())
-    if not options:
-        note("No parish-linked observations available.")
+
+    parish_names = [p["parish"] for p in JAMAICA_PARISHES if p["parish"] in weather["parishes"]]
+    if not parish_names:
+        note("No parish weather locations were returned by the provider.")
         return
-    parish = st.selectbox("Parish", options, key="wx_parish", label_visibility="collapsed")
-    sub = envf[envf["parish"].astype(str) == parish]
-    day = sub["date"].max()
-    latest = sub[sub["date"] == day]
+    parish = st.selectbox("Parish", parish_names, key="wx_parish", label_visibility="collapsed")
+    record = weather["parishes"][parish]
+    current = record.get("current", {})
 
-    def avg(c, mult=1.0):
-        return latest[c].mean() * mult if c in latest and latest[c].notna().any() else float("nan")
+    def val(key, digits=0, suffix=""):
+        value = current.get(key)
+        try:
+            return f"{float(value):.{digits}f}{suffix}" if value is not None else "—"
+        except (TypeError, ValueError):
+            return "—"
 
-    t, rain, wind, hum = avg("temperature_c"), avg("precipitation_mm_day"), avg("wind_speed_m_s", 3.6), avg("relative_humidity_percent")
-    f = lambda v, u, d=0: "—" if pd.isna(v) else f"{v:.{d}f}{u}"
-    if pd.isna(rain):
-        cond, ico = "Rainfall not reported", "⛅"
-    elif rain < 0.5:
-        cond, ico = "Dry day", "☀️"
-    elif rain < 5:
-        cond, ico = "Light rainfall", "🌦️"
-    elif rain < 25:
-        cond, ico = "Moderate rainfall", "🌧️"
-    else:
-        cond, ico = "Heavy rainfall", "⛈️"
-    st.markdown(H(f'''<div class="wx"><div><div class="t">{f(t, "°")}</div><div class="c">{cond}</div></div>
-    <div style="font-size:46px">{ico}</div></div>
+    hourly = record.get("hourly", {})
+    rain24 = None
+    if hourly.get("precipitation"):
+        try:
+            h_start, h_end = next_24_hour_slice(hourly, current)
+            rain24 = sum(float(x or 0) for x in hourly["precipitation"][h_start:h_end])
+        except (TypeError, ValueError):
+            rain24 = None
+    rain24_text = f"{rain24:.1f} mm" if rain24 is not None else "—"
+    condition = record.get("current_description", "Conditions unavailable")
+    code = current.get("weather_code")
+    icon = "⛈️" if code in (95, 96, 99) else "🌧️" if code in (61, 63, 65, 80, 81, 82) else "🌦️" if code in (51, 53, 55, 2, 3) else "☀️"
+    st.markdown(H(f'''<div class="wx"><div><div class="t">{val("temperature_2m", 0, "°C")}</div><div class="c">{esc(condition)}</div></div>
+    <div style="font-size:42px">{icon}</div></div>
     <div style="border-top:1px solid #1A2A41;margin-top:12px;padding-top:8px">
-    <div class="kv"><span>Rainfall (daily)</span><span style="color:#4CC9E0;font-weight:700;font-size:15px">{f(rain, " mm", 1)}</span></div>
-    <div class="kv"><span>Wind</span><span style="font-weight:700;font-size:15px">{f(wind, " km/h")}</span></div>
-    <div class="kv"><span>Humidity</span><span>{f(hum, "%")}</span></div></div>
-    <div style="font-size:10px;color:#5E7390;margin-top:6px">NASA POWER gridded estimate · {day:%d %b %Y} · not a live sensor reading</div>'''),
-                unsafe_allow_html=True)
+    <div class="kv"><span>Rain now</span><span style="color:#4CC9E0;font-weight:700">{val("precipitation", 1, " mm")}</span></div>
+    <div class="kv"><span>Next 24h forecast rain</span><span style="font-weight:700">{rain24_text}</span></div>
+    <div class="kv"><span>Wind / gust</span><span>{val("wind_speed_10m", 0, " km/h")} / {val("wind_gusts_10m", 0, " km/h")}</span></div>
+    <div class="kv"><span>Humidity</span><span>{val("relative_humidity_2m", 0, "%")}</span></div></div>
+    <div style="font-size:10px;color:#5E7390;margin-top:6px">Open-Meteo model-based current estimate · {esc(record.get("reference", parish))} reference point · fetched {esc(weather.get("fetched_at_jamaica", ""))} Jamaica time</div>''' ), unsafe_allow_html=True)
+    st.caption("Not a live station sensor or a parish-wide average.")
 
 
 def trends_body(window):
@@ -710,11 +757,11 @@ if page == "Overview":
 
         c1, c2 = st.columns([1, 1.5], gap="medium")
         with c1:
-            box = card("weather", "Current weather", "Latest NASA POWER daily estimate")
+            box = card("weather", "Parish weather", "Model-based current conditions · Jamaica-wide coverage")
             with box:
                 weather_card_body()
         with c2:
-            box = card("trends", "Environmental trends", "Rainfall & wind · national mean of facility grid cells")
+            box = card("trends", "Historical environmental trends", "NASA POWER · facility-linked grid cells")
             with box:
                 window = st.segmented_control("Window", ["7d", "30d", "90d"], default="30d", key="tr_win",
                                               label_visibility="collapsed") or "30d"
@@ -767,10 +814,250 @@ elif page == "Intelligence Map":
         show_df(data)
 
 elif page == "Weather":
-    page_header("Weather & Environmental Conditions",
-                "NASA POWER gridded daily estimates linked to facility coordinates. Not live station or sensor readings.")
+    page_header("Jamaica-wide Weather Intelligence",
+                "Current model-based conditions and forecasts for all 14 parishes, with historical context kept separate.")
+
+    weather = load_jamaica_weather(7)
+    if weather.get("status") not in {"ok", "partial"} or not weather.get("parishes"):
+        st.warning("Jamaica-wide live weather could not be loaded right now. The historical NASA POWER archive below remains available.")
+        if weather.get("errors"):
+            st.caption(f"Provider response: {weather['errors'][0]}")
+        if st.button("Retry weather data", key="weather_retry"):
+            clear_weather_cache()
+            load_jamaica_weather.clear()
+            st.rerun()
+    else:
+        parish_records = weather["parishes"]
+        summary_rows = []
+        all_temps, all_winds, all_gusts, rain24_values = [], [], [], []
+        for parish_name, record in parish_records.items():
+            current = record.get("current", {})
+            hourly = record.get("hourly", {})
+            daily = record.get("daily", {})
+            try:
+                temp = float(current["temperature_2m"])
+                all_temps.append(temp)
+            except (KeyError, TypeError, ValueError):
+                temp = None
+            try:
+                wind = float(current["wind_speed_10m"])
+                all_winds.append(wind)
+            except (KeyError, TypeError, ValueError):
+                wind = None
+            try:
+                gust = float(current["wind_gusts_10m"])
+                all_gusts.append(gust)
+            except (KeyError, TypeError, ValueError):
+                gust = None
+            rain24 = None
+            try:
+                h_start, h_end = next_24_hour_slice(hourly, current)
+                rain24 = sum(float(x or 0) for x in hourly.get("precipitation", [])[h_start:h_end])
+                rain24_values.append((rain24, parish_name))
+            except (TypeError, ValueError):
+                pass
+            forecast_rain = None
+            try:
+                forecast_rain = max(float(x or 0) for x in daily.get("precipitation_sum", []))
+            except (TypeError, ValueError):
+                pass
+            summary_rows.append({
+                "Parish": parish_name,
+                "Reference town": record.get("reference", ""),
+                "Condition": record.get("current_description", "Unavailable"),
+                "Temperature °C": temp,
+                "Rain now mm": current.get("precipitation"),
+                "Forecast rain next 24h mm": rain24,
+                "Forecast max daily rain mm": forecast_rain,
+                "Wind km/h": wind,
+                "Gust km/h": gust,
+                "Humidity %": current.get("relative_humidity_2m"),
+            })
+
+        temp_text = f"{min(all_temps):.1f}–{max(all_temps):.1f} °C" if all_temps else "Unavailable"
+        wind_text = f"{max(all_winds):.0f} km/h" if all_winds else "Unavailable"
+        gust_text = f"{max(all_gusts):.0f} km/h" if all_gusts else "Unavailable"
+        wettest = max(rain24_values, default=(None, ""))
+        wettest_text = f"{wettest[1]} · {wettest[0]:.1f} mm" if wettest[0] is not None else "Unavailable"
+        kpi_row([
+            ("Parishes returned", f"{weather.get('parish_count', 0)}/14", "Reference-town coverage", "#4CC9E0", "grid"),
+            ("Temperature range", temp_text, "Current model estimate", "#4387F5", "grid"),
+            ("Highest current wind", wind_text, f"Highest gust {gust_text}", "#E9B44C", "warn"),
+            ("Highest forecast rain", wettest_text, "Next 24 hours · parish point", "#4CC9E0", "grid"),
+        ])
+
+        box = card("wx_live_national", "Parish conditions and forecast",
+                   "All Jamaica parishes · values are at representative town locations")
+        with box:
+            st.dataframe(pd.DataFrame(summary_rows).sort_values("Forecast rain next 24h mm", ascending=False, na_position="last"),
+                         use_container_width=True, hide_index=True)
+
+        box = card("wx_parish_map", "Jamaica parish weather map",
+                   "Markers show the representative reference-town points, not parish boundaries")
+        with box:
+            weather_map = folium.Map(location=[18.15, -77.35], zoom_start=8, tiles="OpenStreetMap", control_scale=True)
+            for parish_name, record in parish_records.items():
+                current = record.get("current", {})
+                lat, lon = record.get("latitude"), record.get("longitude")
+                if lat is None or lon is None:
+                    continue
+                try:
+                    temp = float(current.get("temperature_2m"))
+                    temp_label = f"{temp:.1f} °C"
+                except (TypeError, ValueError):
+                    temp_label = "Temperature unavailable"
+                try:
+                    wind_label = f"{float(current.get('wind_speed_10m')):.0f} km/h"
+                except (TypeError, ValueError):
+                    wind_label = "Wind unavailable"
+                popup_html = (f"<b>{esc(parish_name)}</b><br>{esc(record.get('reference', ''))}"
+                              f"<br>{esc(record.get('current_description', ''))}"
+                              f"<br>{esc(temp_label)}<br>Wind: {esc(wind_label)}")
+                folium.CircleMarker(location=[lat, lon], radius=7, color="#4CC9E0",
+                                   fill=True, fill_color="#4CC9E0", fill_opacity=0.9,
+                                   tooltip=f"{parish_name} · {temp_label}",
+                                   popup=folium.Popup(popup_html, max_width=260)).add_to(weather_map)
+            st_folium(weather_map, use_container_width=True, height=430,
+                      key="ares_weather_parish_map", returned_objects=[])
+
+        available_parishes = [p["parish"] for p in JAMAICA_PARISHES if p["parish"] in parish_records]
+        selected_parish = st.selectbox("Parish forecast", available_parishes, key="wx_forecast_parish")
+        selected_record = parish_records[selected_parish]
+        selected_daily = selected_record.get("daily", {})
+        selected_hourly = selected_record.get("hourly", {})
+
+        left, right = st.columns(2, gap="medium")
+        with left:
+            box = card("wx_daily_temp", f"{selected_parish} · 7-day temperature", "Daily maximum and minimum · °C")
+            with box:
+                daily_frame = pd.DataFrame({
+                    "Date": selected_daily.get("time", []),
+                    "Maximum °C": selected_daily.get("temperature_2m_max", []),
+                    "Minimum °C": selected_daily.get("temperature_2m_min", []),
+                })
+                if not daily_frame.empty:
+                    daily_frame["Date"] = pd.to_datetime(daily_frame["Date"], errors="coerce")
+                    st.line_chart(daily_frame.set_index("Date")[["Maximum °C", "Minimum °C"]])
+                else:
+                    st.info("Daily temperature forecast is unavailable.")
+        with right:
+            box = card("wx_daily_rain", f"{selected_parish} · 7-day rainfall", "Forecast daily total · mm")
+            with box:
+                rain_frame = pd.DataFrame({
+                    "Date": selected_daily.get("time", []),
+                    "Rainfall mm": selected_daily.get("precipitation_sum", []),
+                    "Rain probability %": selected_daily.get("precipitation_probability_max", []),
+                })
+                if not rain_frame.empty:
+                    rain_frame["Date"] = pd.to_datetime(rain_frame["Date"], errors="coerce")
+                    st.bar_chart(rain_frame.set_index("Date")[["Rainfall mm"]])
+                    st.dataframe(rain_frame, use_container_width=True, hide_index=True)
+                else:
+                    st.info("Daily rainfall forecast is unavailable.")
+
+        box = card("wx_hourly", f"{selected_parish} · next 24 hours", "Hourly model forecast")
+        with box:
+            h_start, h_end = next_24_hour_slice(selected_hourly, selected_record.get("current", {}))
+            hourly_times = selected_hourly.get("time", [])[h_start:h_end]
+            hourly_frame = pd.DataFrame({
+                "Local time": hourly_times,
+                "Temperature °C": selected_hourly.get("temperature_2m", [])[h_start:h_end],
+                "Rain probability %": selected_hourly.get("precipitation_probability", [])[h_start:h_end],
+                "Rain mm": selected_hourly.get("precipitation", [])[h_start:h_end],
+                "Wind km/h": selected_hourly.get("wind_speed_10m", [])[h_start:h_end],
+                "Gust km/h": selected_hourly.get("wind_gusts_10m", [])[h_start:h_end],
+                "Condition": [weather_description(x) for x in selected_hourly.get("weather_code", [])[h_start:h_end]],
+            })
+            if not hourly_frame.empty:
+                st.dataframe(hourly_frame, use_container_width=True, hide_index=True)
+            else:
+                st.info("Hourly forecast is unavailable.")
+
+        st.caption(f"{weather.get('provider')} · {weather.get('attribution')} · Updated {weather.get('fetched_at_jamaica')} Jamaica time.")
+        st.caption(weather.get("limitations", ""))
+        if weather.get("errors"):
+            st.warning("Some parish locations did not return weather data: " + "; ".join(weather["errors"]))
+
+    # Official CAP warnings are displayed separately from forecast model output.
+    alert_status = official_alerts_status()
+    box = card("wx_official_alerts", "Official severe weather alerts", "Jamaica Meteorological Service SmartAlert · CAP feed")
+    with box:
+        if alert_status.get("status") == "ok":
+            if alert_status.get("alerts"):
+                st.warning(alert_status.get("message", "Official alerts are active."))
+                for idx, alert in enumerate(alert_status["alerts"]):
+                    title = alert.get("headline") or alert.get("event") or "Official weather alert"
+                    severity = alert.get("severity", "Unknown")
+                    area_text = ", ".join(alert.get("areas") or []) or "Affected area not specified in feed"
+                    with st.expander(f"{severity.upper()} · {title} · {area_text}", expanded=(idx == 0)):
+                        st.markdown(f"**Event:** {esc(alert.get('event', 'Weather alert'))}")
+                        st.markdown(f"**Severity / urgency / certainty:** {esc(severity)} / {esc(alert.get('urgency', 'Unknown'))} / {esc(alert.get('certainty', 'Unknown'))}")
+                        if alert.get("description"):
+                            st.write(alert["description"])
+                        if alert.get("instruction"):
+                            st.markdown("**Official instructions**")
+                            st.write(alert["instruction"])
+                        if alert.get("onset") or alert.get("expires"):
+                            st.caption(f"Onset: {alert.get('onset') or 'Not specified'} · Expires: {alert.get('expires') or 'Not specified'}")
+                        if alert.get("web"):
+                            st.markdown(f"[Official alert details]({alert['web']})")
+            else:
+                st.success(alert_status.get("message", "No active CAP alerts returned."))
+        else:
+            st.warning(alert_status.get("message", "Official alert feed unavailable. Check SmartAlert directly."))
+        st.caption(f"Feed checked: {alert_status.get('fetched_at_utc', 'time unavailable')} · {alert_status.get('attribution', '')}")
+        st.markdown("[Open Jamaica Met Service SmartAlert](https://alert.metservice.gov.jm/) · [ODPEM](https://www.odpem.org.jm/)")
+        if st.button("Refresh official alerts", key="wx_refresh_alerts"):
+            clear_weather_cache()
+            load_jamaica_weather.clear()
+            load_parish_weather_history.clear()
+            st.rerun()
+
+    # Parish-specific historical reanalysis context. This is additional to, not a replacement for, NASA POWER.
+    box = card("wx_era5_history", "Parish historical weather context", "ERA5 daily reanalysis · not station observations")
+    with box:
+        hist_parish = st.selectbox("Historical parish", [p["parish"] for p in JAMAICA_PARISHES], key="wx_hist_parish")
+        hist_left, hist_right = st.columns(2)
+        default_end = datetime.now(JM_TZ).date() - timedelta(days=7)
+        default_start = default_end - timedelta(days=29)
+        hist_start = hist_left.date_input("Start date", value=default_start, key="wx_hist_start")
+        hist_end = hist_right.date_input("End date", value=default_end, max_value=default_end, key="wx_hist_end")
+        if hist_end >= hist_start and hist_end <= default_end:
+            with st.spinner("Loading parish historical weather..."):
+                try:
+                    hist = load_parish_weather_history(hist_parish, hist_start.isoformat(), hist_end.isoformat())
+                    hist_daily = hist.get("daily", {})
+                    hist_frame = pd.DataFrame({
+                        "Date": hist_daily.get("time", []),
+                        "Mean °C": hist_daily.get("temperature_2m_mean", []),
+                        "Maximum °C": hist_daily.get("temperature_2m_max", []),
+                        "Minimum °C": hist_daily.get("temperature_2m_min", []),
+                        "Rain mm": hist_daily.get("precipitation_sum", []),
+                        "Maximum wind km/h": hist_daily.get("wind_speed_10m_max", []),
+                    })
+                    if not hist_frame.empty:
+                        hist_frame["Date"] = pd.to_datetime(hist_frame["Date"], errors="coerce")
+                        h1, h2 = st.columns(2)
+                        with h1:
+                            st.line_chart(hist_frame.set_index("Date")[["Mean °C", "Maximum °C", "Minimum °C"]])
+                        with h2:
+                            st.bar_chart(hist_frame.set_index("Date")[["Rain mm"]])
+                        st.dataframe(hist_frame, use_container_width=True, hide_index=True)
+                    else:
+                        st.info("No historical daily records were returned for this range.")
+                    st.caption(hist.get("provider", "") + " · " + hist.get("attribution", ""))
+                    st.caption(hist.get("limitations", ""))
+                except Exception as exc:
+                    st.error(f"Could not load historical parish weather: {exc}")
+        else:
+            st.info("Choose a valid historical range ending at least 5 days before today.")
+
+    # Preserve the existing NASA POWER archive and facility-linked indicators.
+    st.divider()
+    page_header("NASA POWER Environmental Archive",
+                "Existing daily gridded observations linked to facility coordinates. Retained as the original historical data layer.")
     if env.empty:
-        st.warning("No environmental observations are stored yet.")
+        st.warning("No NASA POWER environmental observations are stored yet.")
     else:
         latest = env["date"].max()
         kpi_row([
@@ -1177,6 +1464,230 @@ elif page == "Infrastructure":
         "resilient. Elevation is a terrain-model estimate, not a site survey. "
         "Operational status changes should be supported by dated evidence. "
         "Approved source-reported status is not equivalent to live verification."
+    )
+
+
+elif page == "AI Intelligence":
+    page_header(
+        "AI Intelligence Assessment",
+        "Evidence-grounded facility analysis with automatic rule-based fallback when the AI service is unavailable."
+    )
+
+    st.markdown(
+        '<div class="note">AI-generated analysis is advisory. It is not an official warning, '
+        'a live forecast, an engineering inspection or confirmation of damage. '
+        'Source-data coverage and limitations are shown with each assessment.</div>',
+        unsafe_allow_html=True,
+    )
+
+    # The evidence service requires the authoritative ARES master asset ID.
+    id_column = "ares_asset_id" if "ares_asset_id" in facilities.columns else None
+    name_column = "facility_name" if "facility_name" in facilities.columns else None
+
+    if id_column is None:
+        st.error(
+            "The facility register loaded by this application does not expose "
+            "the required ares_asset_id field. AI assessment is paused rather "
+            "than attempting an unsafe match using a legacy facility ID."
+        )
+    elif facilities.empty:
+        st.warning("No facilities are available in the current facility register.")
+    else:
+        facility_options = facilities[
+            facilities[id_column].notna()
+        ].copy()
+
+        facility_options[id_column] = facility_options[id_column].astype(str).str.strip()
+        facility_options = facility_options[
+            facility_options[id_column].str.startswith("ARES-", na=False)
+        ].drop_duplicates(subset=[id_column])
+
+        if facility_options.empty:
+            st.warning(
+                "No authoritative ARES asset IDs were found in the facility register. "
+                "Check the master asset loader before running an assessment."
+            )
+        else:
+            facility_options["_display"] = facility_options.apply(
+                lambda row: (
+                    f"{row[name_column]} · {row[id_column]}"
+                    if name_column and pd.notna(row.get(name_column))
+                    else str(row[id_column])
+                ),
+                axis=1,
+            )
+            display_to_id = dict(zip(
+                facility_options["_display"],
+                facility_options[id_column],
+            ))
+
+            selected_label = st.selectbox(
+                "Select a facility",
+                options=list(display_to_id.keys()),
+                key="ai_facility_select",
+            )
+            selected_asset_id = display_to_id[selected_label]
+
+            selected_row = facility_options[
+                facility_options[id_column] == selected_asset_id
+            ].iloc[0]
+
+            info_cols = st.columns(3)
+            with info_cols[0]:
+                st.metric("ARES asset ID", selected_asset_id)
+            with info_cols[1]:
+                st.metric(
+                    "Parish",
+                    str(selected_row.get("parish", "Not recorded"))
+                    if pd.notna(selected_row.get("parish"))
+                    else "Not recorded",
+                )
+            with info_cols[2]:
+                st.metric(
+                    "Reported status",
+                    str(selected_row.get("operational_status", "Unknown")),
+                )
+
+            st.caption(
+                "An assessment is generated only when you press the button. "
+                "AI requests may take time or be unavailable; the rule-based "
+                "evidence summary is used automatically if all configured AI models fail."
+            )
+
+            run_assessment = st.button(
+                "Generate intelligence assessment",
+                key="btn_run_ai_assessment",
+                type="primary",
+                use_container_width=True,
+            )
+
+            if run_assessment:
+                try:
+                    with st.spinner("Collecting facility evidence and generating assessment…"):
+                        evidence_package = get_facility_ai_evidence(selected_asset_id)
+                        result = generate_facility_intelligence(evidence_package)
+                    st.session_state["ares_ai_result"] = result
+                    st.session_state["ares_ai_result_asset_id"] = selected_asset_id
+                    st.session_state["ares_ai_result_error"] = None
+                except Exception as exc:
+                    st.session_state["ares_ai_result"] = None
+                    st.session_state["ares_ai_result_asset_id"] = selected_asset_id
+                    st.session_state["ares_ai_result_error"] = str(exc)
+
+            result = st.session_state.get("ares_ai_result")
+            result_asset_id = st.session_state.get("ares_ai_result_asset_id")
+            result_error = st.session_state.get("ares_ai_result_error")
+
+            if result_asset_id == selected_asset_id and result_error:
+                st.error(
+                    "ARES could not build an assessment for this facility. "
+                    "Check that the AI and fallback modules are installed and "
+                    "that the facility evidence can be read."
+                )
+                with st.expander("Technical detail"):
+                    st.code(result_error)
+
+            elif result_asset_id == selected_asset_id and isinstance(result, dict):
+                assessment = result.get("assessment") or {}
+                is_ai = result.get("mode") == "AI"
+
+                st.divider()
+                if is_ai:
+                    st.success("AI-generated assessment")
+                    st.caption(
+                        f"Provider: {result.get('provider') or 'Configured provider'} · "
+                        f"Model: {result.get('model') or 'Model not reported'}"
+                    )
+                else:
+                    st.warning(
+                        "Rule-based fallback assessment — AI service unavailable"
+                    )
+                    st.caption(
+                        "This result is generated from explicit evidence checks. "
+                        "It is not an AI-generated interpretation."
+                    )
+
+                summary = assessment.get("assessment_summary")
+                if not summary:
+                    summary = assessment.get("summary")
+                if summary:
+                    box = card("ai_summary", "Assessment summary")
+                    with box:
+                        st.write(str(summary))
+
+                # AI and fallback engines use different field names and shapes.
+                sections = [
+                    ("evidence_observed", "Evidence observed"),
+                    ("potential_threats", "Potential threats"),
+                    ("operational_concerns", "Operational concerns"),
+                    ("recommended_actions", "Recommended actions"),
+                    ("missing_information", "Missing information"),
+                    ("assessment_limitations", "Assessment limitations"),
+                ]
+
+                for field, heading in sections:
+                    items = assessment.get(field)
+                    if not items:
+                        continue
+                    box = card(f"ai_{field}", heading)
+                    with box:
+                        if isinstance(items, (str, dict)):
+                            items = [items]
+                        if isinstance(items, list):
+                            for item in items:
+                                if isinstance(item, dict):
+                                    category = item.get("category")
+                                    finding = item.get("finding")
+                                    if category and finding:
+                                        st.markdown(f"**{category}:** {finding}")
+                                    else:
+                                        st.write(
+                                            " · ".join(
+                                                f"{key}: {value}"
+                                                for key, value in item.items()
+                                            )
+                                        )
+                                else:
+                                    st.markdown(f"- {item}")
+
+                confidence = assessment.get("confidence")
+                confidence_explanation = assessment.get("confidence_explanation")
+                if confidence or confidence_explanation:
+                    box = card("ai_confidence", "Confidence and evidence quality")
+                    with box:
+                        if confidence:
+                            st.markdown(f"**Confidence:** {confidence}")
+                        if confidence_explanation:
+                            st.write(confidence_explanation)
+
+                if not is_ai and result.get("fallback_reason"):
+                    with st.expander("Why the rule-based fallback was used"):
+                        st.write(result["fallback_reason"])
+
+                download_payload = {
+                    "facility_id": selected_asset_id,
+                    "service_result": result,
+                }
+                st.download_button(
+                    "Download assessment (JSON)",
+                    data=json.dumps(
+                        download_payload,
+                        indent=2,
+                        ensure_ascii=False,
+                        default=str,
+                    ).encode("utf-8"),
+                    file_name=f"ares_assessment_{selected_asset_id}.json",
+                    mime="application/json",
+                    key="dl_ai_assessment",
+                    use_container_width=True,
+                )
+
+    note(
+        "ARES AI output is a decision-support interpretation of the evidence "
+        "retrieved for the selected asset. Historical storm-track proximity does "
+        "not establish past damage or future impact. Missing or unknown evidence "
+        "must not be interpreted as a safe condition. Analysts must verify source "
+        "records and consult official Jamaican warning authorities."
     )
 
 
