@@ -22,6 +22,163 @@ VALID_STATUSES = {
 }
 
 
+# A recorded status older than this is shown as ageing / stale. Operators
+# should re-verify before relying on it. Thresholds are an ARES screening rule.
+STATUS_CURRENT_DAYS = 14
+STATUS_STALE_DAYS = 30
+
+
+def add_status_freshness(df):
+    """
+    Add status_as_of, status_basis, status_age_days and status_freshness.
+
+    The date used is last_verified when present, otherwise the time the status
+    was recorded in ARES (labelled 'Recorded', not 'Verified').
+    """
+
+    df = df.copy()
+
+    if df.empty:
+        for column in (
+            "status_as_of", "status_basis",
+            "status_age_days", "status_freshness",
+        ):
+            df[column] = pd.NA
+        return df
+
+    today = pd.Timestamp.now(tz="UTC").normalize()
+
+    verified_raw = (
+        df["last_verified"].astype("object")
+        if "last_verified" in df
+        else pd.Series([None] * len(df), index=df.index, dtype="object")
+    )
+    verified = pd.to_datetime(
+        verified_raw.mask(verified_raw.astype(str).str.strip() == ""),
+        errors="coerce", utc=True
+    )
+
+    recorded_raw = (
+        df["status_updated_at"]
+        if "status_updated_at" in df
+        else pd.Series([None] * len(df), index=df.index, dtype="object")
+    )
+    recorded = pd.to_datetime(
+        recorded_raw, errors="coerce", utc=True, format="mixed"
+    )
+
+    as_of = verified.fillna(recorded).dt.normalize()
+    age = (today - as_of).dt.days
+
+    df["status_as_of"] = as_of.dt.strftime("%Y-%m-%d")
+    df["status_basis"] = verified.notna().map(
+        {True: "Verified", False: "Recorded"}
+    ).where(as_of.notna(), "None")
+    df["status_age_days"] = age
+
+    def classify(row_status, row_age):
+        if str(row_status) == "Unknown":
+            return "No status"
+        if pd.isna(row_age):
+            return "Undated"
+        if row_age <= STATUS_CURRENT_DAYS:
+            return "Current"
+        if row_age <= STATUS_STALE_DAYS:
+            return "Ageing"
+        return "Stale"
+
+    df["status_freshness"] = [
+        classify(s, a)
+        for s, a in zip(df["operational_status"], age)
+    ]
+
+    return df
+
+
+def _ensure_status_history_table(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS operational_status_history (
+            history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ares_asset_id TEXT NOT NULL,
+            previous_status TEXT,
+            new_status TEXT NOT NULL,
+            evidence_source TEXT,
+            verified_date TEXT,
+            changed_by TEXT,
+            method TEXT,
+            changed_at_utc TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_status_history_asset
+        ON operational_status_history (ares_asset_id, changed_at_utc)
+    """)
+
+
+def record_status_history(
+    conn,
+    ares_asset_id,
+    previous_status,
+    new_status,
+    evidence_source=None,
+    verified_date=None,
+    changed_by=None,
+    method="Manual update",
+):
+    """Append one row to the status history using an open connection."""
+
+    from datetime import datetime, timezone
+
+    _ensure_status_history_table(conn)
+    conn.execute(
+        """
+        INSERT INTO operational_status_history (
+            ares_asset_id, previous_status, new_status, evidence_source,
+            verified_date, changed_by, method, changed_at_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            ares_asset_id,
+            None if previous_status is None else str(previous_status),
+            str(new_status),
+            evidence_source,
+            verified_date,
+            changed_by,
+            method,
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        ),
+    )
+
+
+def get_status_history(limit=50):
+    """Most recent status changes, newest first, with facility names."""
+
+    with get_connection() as conn:
+        _ensure_status_history_table(conn)
+        return pd.read_sql_query(
+            """
+            SELECT
+                h.changed_at_utc,
+                h.ares_asset_id,
+                m.facility_name,
+                h.previous_status,
+                h.new_status,
+                h.method,
+                h.changed_by,
+                h.verified_date,
+                h.evidence_source
+            FROM operational_status_history AS h
+            LEFT JOIN master_assets AS m
+                ON m.ares_asset_id = h.ares_asset_id
+            ORDER BY h.history_id DESC
+            LIMIT ?
+            """,
+            conn,
+            params=(int(limit),),
+        )
+
+
 def get_connection():
     if not DB_PATH.exists():
         raise FileNotFoundError(
@@ -74,7 +231,8 @@ def load_facilities():
                 ma.source_reference,
                 ma.coordinate_confidence,
                 ma.last_verified,
-                ma.capacity
+                ma.capacity,
+                ma.updated_at_utc AS status_updated_at
             FROM master_assets AS ma
             LEFT JOIN asset_id_crosswalk AS jam
                 ON jam.ares_asset_id = ma.ares_asset_id
@@ -101,7 +259,7 @@ def load_facilities():
         df["longitude"], errors="coerce"
     )
 
-    return df
+    return add_status_freshness(df)
 
 
 def filter_by_sector(df, sector):
@@ -158,7 +316,7 @@ def _validate_update(update):
     }
 
 
-def update_facility_statuses(updates):
+def update_facility_statuses(updates, changed_by="ARES Analyst"):
     """
     Apply a validated batch of status updates directly to master_assets.
     facility_id may be a JAM_REGISTER ID or an ARES master ID.
@@ -183,7 +341,7 @@ def update_facility_statuses(updates):
         for item in validated:
             row = conn.execute(
                 """
-                SELECT ma.ares_asset_id
+                SELECT ma.ares_asset_id, ma.operational_status
                 FROM master_assets AS ma
                 LEFT JOIN asset_id_crosswalk AS jam
                     ON jam.ares_asset_id = ma.ares_asset_id
@@ -208,9 +366,9 @@ def update_facility_statuses(updates):
                     f"Facility ID is ambiguous: {item['facility_id']}"
                 )
 
-            updated_rows.append((row[0][0], item))
+            updated_rows.append((row[0][0], row[0][1], item))
 
-        for ares_asset_id, item in updated_rows:
+        for ares_asset_id, old_status, item in updated_rows:
             conn.execute(
                 """
                 UPDATE master_assets
@@ -226,6 +384,17 @@ def update_facility_statuses(updates):
                     item["verified_date"],
                     ares_asset_id,
                 )
+            )
+
+            record_status_history(
+                conn,
+                ares_asset_id,
+                old_status,
+                item["status"],
+                evidence_source=item["evidence_source"] or None,
+                verified_date=item["verified_date"],
+                changed_by=changed_by,
+                method="Manual update",
             )
 
         conn.commit()

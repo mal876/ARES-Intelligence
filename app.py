@@ -1,6 +1,7 @@
 import html
 import json
 import os
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import altair as alt
@@ -15,12 +16,27 @@ from Modules.alert_management import (
     get_managed_alerts,
     update_alert,
     get_alert_history,
+    resolve_cleared_alerts,
+    ENGINE_ALERT_TYPES,
+    DATA_QUALITY_ALERT_TYPES,
 )
 
-from Modules.data_loader import load_facilities, update_facility_status
+from Modules.data_loader import (
+    load_facilities,
+    update_facility_status,
+    get_status_history,
+    record_status_history,
+    STATUS_CURRENT_DAYS,
+    STATUS_STALE_DAYS,
+)
 from Modules.environmental_store import load_environmental_data
 from Modules.environmental_indicators import get_latest_facility_indicators
-from Modules.exposure_assessment import assess_facility_exposure
+from Modules.exposure_assessment import (
+    assess_facility_exposure,
+    rainfall_exposure_score,
+    wind_exposure_score,
+    classify_exposure,
+)
 from Modules.infrastructure_vulnerability import assess_infrastructure_vulnerability
 from Modules.risk_engine import assess_integrated_risk
 from Modules.explanations import add_assessment_explanations
@@ -39,6 +55,14 @@ from Modules.ares_jamaica_weather import (
     clear_weather_cache,
     weather_description,
 )
+from Modules.live_weather_alerts import (
+    generate_live_alerts,
+    parish_forecast_summary,
+    LIVE_ALERT_TYPES,
+    OFFICIAL_ALERT_PREFIX,
+)
+from Modules.environmental_update import run_environmental_update
+from Modules.drainage_store import update_facility_drainage, load_facility_drainage
 
 st.set_page_config(
     page_title="ARES Intelligence",
@@ -48,6 +72,7 @@ st.set_page_config(
 )
 
 JM_TZ = timezone(timedelta(hours=-5))  
+ARES_DB = Path("Data/processed/ares_environmental.db")
 PARISH_GEOJSON = "Data/jamaica_parishes.geojson"  
 
 # CARTO's free dark tiles now return an "API KEY REQUIRED" watermark, so use key-free basemaps.
@@ -247,6 +272,35 @@ div[data-baseweb="popover"] ul,div[data-baseweb="popover"] [role="listbox"]{back
 .wx .c{font-size:13px;color:#B7C5D5;margin-top:6px;}
 .leg{display:flex;gap:16px;font-size:11px;color:var(--muted);margin-top:2px;}
 .leg i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;}
+
+/* ---- added: pills, dense tables, banners, section headers, form widgets ---- */
+.pill{display:inline-block;padding:3px 9px;border-radius:6px;font-size:10px;font-weight:700;letter-spacing:.5px;white-space:nowrap;}
+.tbl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;padding:8px 14px 2px;background:#0B1422;}
+[data-testid="stMarkdownContainer"] table.tbl.dense td{padding:9px 14px 9px 0!important;font-size:12px;}
+[data-testid="stMarkdownContainer"] table.tbl.dense th{white-space:nowrap;padding-right:14px!important;}
+[data-testid="stMarkdownContainer"] table.tbl td.num{font-variant-numeric:tabular-nums;text-align:right;}
+.sh{margin:28px 0 8px;padding-top:18px;border-top:1px solid var(--line);}
+.sh-t{font-size:20px;font-weight:700;color:#F3F8FD;letter-spacing:-.3px;}
+.sh-s{font-size:12px;color:var(--muted);margin-top:4px;}
+.banner{border-radius:10px;padding:11px 14px;font-size:12px;line-height:1.55;margin:2px 0 6px;border:1px solid var(--line);}
+.banner b{display:block;font-size:13px;margin-bottom:2px;}
+.b-amber{background:#2A2414;border-color:#4A3C18;color:#E9D29A;}
+.b-red{background:#2B1A1F;border-color:#5A2A33;color:#F4B4B8;}
+.b-green{background:#0F2A27;border-color:#1B4B41;color:#9FE3CB;}
+.b-cyan{background:#0E2230;border-color:#1F4A5E;color:#B3C5D8;}
+[data-testid="stMetric"]{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 16px;}
+[data-testid="stMetricLabel"] p{color:#A6B7CB!important;font-size:12px!important;}
+[data-testid="stMetricValue"]{color:#F4F8FC!important;}
+[data-testid="stExpander"]{background:var(--card);border:1px solid var(--line)!important;border-radius:12px;}
+[data-testid="stExpander"] summary p{color:#D6E2F0!important;font-weight:600;font-size:13px;}
+[data-testid="stForm"]{background:transparent;border:1px solid var(--line);border-radius:12px;}
+[data-testid="stTextArea"] textarea,[data-testid="stDateInput"] input,[data-testid="stNumberInput"] input{background:#0C1627!important;border-color:var(--line)!important;color:var(--text)!important;border-radius:9px!important;}
+[data-testid="stDateInput"] div[data-baseweb="input"]{background:#0C1627!important;}
+[data-testid="stFormSubmitButton"] button{background:#12303F;color:#BDEEFF;border:1px solid #23576B;border-radius:9px;font-weight:600;min-height:40px;width:100%;}
+[data-testid="stFormSubmitButton"] button:hover{background:#18405A;border-color:var(--cyan);color:#fff;}
+[data-testid="stFormSubmitButton"] button p{color:inherit!important;}
+[data-testid="stTabs"] button{color:#8FA3BA;}
+[data-testid="stTabs"] button[aria-selected="true"]{color:#7EE0F5;}
 </style>
 """, unsafe_allow_html=True)
 
@@ -296,7 +350,7 @@ def kpi_row(items):
 def page_header(title, sub):
     now = datetime.now(JM_TZ)
     st.markdown(H(f'''<div class="ph"><div><div class="ph-t">{title}</div><div class="ph-s">{sub}</div></div>
-    <div class="ph-r"><div><span class="feed">● RESEARCH BUILD</span><span class="ph-d">{now:%d %b %Y} · {now:%H:%M} EST</span></div>
+    <div class="ph-r"><div><span class="feed">● RESEARCH BUILD</span><span class="ph-d">{now:%d %b %Y} · {now:%H:%M} UTC−5</span></div>
     <div class="ph-n">Research data · verify source data before operational use</div></div></div>'''), unsafe_allow_html=True)
 
 
@@ -316,18 +370,240 @@ def score_color(s):
 
 
 # ---------------------------------------------------------------------
+# SHARED UI HELPERS (keep every page on the same visual system)
+# ---------------------------------------------------------------------
+PRIORITY_COLOR = {"Critical": "#F07178", "Warning": "#F0914A", "Advisory": "#E9B44C", "Information": "#4CC9E0"}
+ALERT_STATE_COLOR = {"New": "#4CC9E0", "Acknowledged": "#E9B44C", "Under Investigation": "#B79CF0", "Resolved": "#35D399"}
+FRESH_COLOR = {"Current": "#35D399", "Ageing": "#E9B44C", "Stale": "#F07178", "No status": "#7F93AA", "Undated": "#7F93AA"}
+REVIEW_COLOR = {"Approved": "#35D399", "Rejected": "#F07178", "Pending": "#E9B44C"}
+PILL_COLORS = {
+    "priority": PRIORITY_COLOR,
+    "status": {**ALERT_STATE_COLOR, **STATUS_COLOR},
+    "operational_status": STATUS_COLOR,
+    "previous_status": STATUS_COLOR,
+    "new_status": STATUS_COLOR,
+    "proposed_status": STATUS_COLOR,
+    "current_status": STATUS_COLOR,
+    "combined_exposure": RISK_COLOR,
+    "baseline_exposure": RISK_COLOR,
+    "scenario_exposure": RISK_COLOR,
+    "status_freshness": FRESH_COLOR,
+    "review_state": REVIEW_COLOR,
+}
+ACTIONABLE = {"Advisory", "Warning", "Critical"}
+SEVERITY_ORDER = {"Critical": 4, "Warning": 3, "Advisory": 2, "Information": 1}
+
+
+def pill(text, color):
+    return (f'<span class="pill" style="background:{rgba(color, .14)};color:{color};'
+            f'border:1px solid {rgba(color, .3)}">{esc(text)}</span>')
+
+
+def fmt_cell(v):
+    if v is None:
+        return "—"
+    try:
+        if pd.isna(v):
+            return "—"
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, pd.Timestamp):
+        return v.strftime("%d %b %Y %H:%M") if (v.hour or v.minute) else v.strftime("%d %b %Y")
+    if isinstance(v, bool):
+        return "Yes" if v else "No"
+    if isinstance(v, int) or (hasattr(v, "dtype") and getattr(v.dtype, "kind", "") in "iu"):
+        return f"{int(v):,}"
+    if isinstance(v, float) or (hasattr(v, "dtype") and getattr(v.dtype, "kind", "") == "f"):
+        f = float(v)
+        return f"{f:,.0f}" if abs(f - round(f)) < 1e-9 else f"{f:,.1f}"
+    return str(v)
+
+
+def html_table(df, columns=None, headers=None, limit=60, num_cols=(), dense=True,
+               empty="No records.", truncate=70):
+    """Themed table that matches the Priority-facilities style used on the Overview."""
+    if df is None or len(df) == 0:
+        return f'<div class="note">{esc(empty)}</div>'
+    cols = [c for c in (columns or list(df.columns)) if c in df.columns]
+    headers = headers or {}
+    head = "".join(f'<th>{esc(headers.get(c, c.replace("_", " ")).upper())}</th>' for c in cols)
+    body = []
+    for _, r in df.head(limit).iterrows():
+        tds = []
+        for c in cols:
+            txt = fmt_cell(r[c])
+            colors = PILL_COLORS.get(c)
+            if colors and txt in colors:
+                tds.append(f"<td>{pill(txt, colors[txt])}</td>")
+            else:
+                cls = ' class="num"' if c in num_cols else ""
+                short = txt if len(txt) <= truncate else txt[:truncate - 1] + "…"
+                tds.append(f'<td{cls} title="{esc(txt)}">{esc(short)}</td>')
+        body.append("<tr>" + "".join(tds) + "</tr>")
+    more = (f'<div class="ch-s" style="padding:8px 0 10px">Showing {min(limit, len(df)):,} of {len(df):,} rows.</div>'
+            if len(df) > limit else "")
+    return H(f'<div class="tbl-wrap"><table class="tbl{" dense" if dense else ""}"><tr>{head}</tr>'
+             f'{"".join(body)}</table>{more}</div>')
+
+
+def show_table(container, df, **kw):
+    container.markdown(html_table(df, **kw), unsafe_allow_html=True)
+
+
+def kv_block(pairs):
+    rows = "".join(f'<div class="kv"><span>{esc(k)}</span><span>{esc(v)}</span></div>'
+                   for k, v in pairs if v is not None and str(v) != "" and not (not isinstance(v, str) and pd.isna(v)))
+    return H(rows) if rows else ""
+
+
+def section_header(title, sub=""):
+    sub_html = f'<div class="sh-s">{sub}</div>' if sub else ""
+    st.markdown(H(f'<div class="sh"><div class="sh-t">{title}</div>{sub_html}</div>'), unsafe_allow_html=True)
+
+
+def banner(kind, title, text):
+    st.markdown(H(f'<div class="banner b-{kind}"><b>{title}</b>{text}</div>'), unsafe_allow_html=True)
+
+
+def _axis(**kw):
+    return alt.Axis(labelColor="#7F93AA", titleColor="#7F93AA", gridColor="#16253A", domain=False,
+                    tickColor="#1A2A41", **kw)
+
+
+def show_chart(chart):
+    chart = chart.properties(background="transparent").configure_view(stroke=None)
+    try:
+        st.altair_chart(chart, width="stretch")
+    except TypeError:
+        st.altair_chart(chart, use_container_width=True)
+
+
+def themed_line(df, x, ys, colors=None, height=230, y_title=None):
+    d = df[[x] + list(ys)].melt(x, var_name="Series", value_name="Value")
+    palette = (colors or ["#4CC9E0", "#B79CF0", "#E9B44C"])[:len(ys)]
+    chart = alt.Chart(d).mark_line(strokeWidth=2.2, interpolate="monotone",
+                                   point=alt.OverlayMarkDef(size=24)).encode(
+        x=alt.X(f"{x}:T", axis=alt.Axis(title=None, labelColor="#7F93AA", grid=False, domain=False,
+                                        tickColor="#1A2A41", format="%d %b")),
+        y=alt.Y("Value:Q", axis=_axis(title=y_title)),
+        color=alt.Color("Series:N", scale=alt.Scale(domain=list(ys), range=palette),
+                        legend=alt.Legend(orient="top", labelColor="#B7C5D5", title=None)),
+        tooltip=[alt.Tooltip(f"{x}:T", format="%d %b %Y"), "Series:N", alt.Tooltip("Value:Q", format=".1f")],
+    ).properties(height=height)
+    show_chart(chart)
+
+
+def themed_bar(df, x, y, color="#2C6E92", height=230, y_title=None, tooltip_title=None):
+    chart = alt.Chart(df).mark_bar(color=color, opacity=.85, cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
+        x=alt.X(f"{x}:T", axis=alt.Axis(title=None, labelColor="#7F93AA", grid=False, domain=False,
+                                        tickColor="#1A2A41", format="%d %b")),
+        y=alt.Y(f"{y}:Q", axis=_axis(title=y_title)),
+        tooltip=[alt.Tooltip(f"{x}:T", format="%d %b %Y"), alt.Tooltip(f"{y}:Q", title=tooltip_title or y, format=".1f")],
+    ).properties(height=height)
+    show_chart(chart)
+
+
+def base_map(location, zoom=8):
+    """Dark basemap shared by every map in ARES."""
+    m = folium.Map(location=location, zoom_start=zoom, tiles=None, control_scale=True, max_zoom=16)
+    css = ".leaflet-container{background:#0B1424!important}"
+    if BASEMAP == "osm_dark":
+        css += ".leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.85) contrast(.9) saturate(.5)}"
+        folium.TileLayer(tiles="https://tile.openstreetmap.org/{z}/{x}/{y}.png", attr="© OpenStreetMap contributors",
+                         max_zoom=16, name="basemap").add_to(m)
+    else:
+        folium.TileLayer(tiles=ESRI.format(layer="World_Dark_Gray_Base"), attr=ESRI_ATTR, max_zoom=16, name="basemap").add_to(m)
+        folium.TileLayer(tiles=ESRI.format(layer="World_Dark_Gray_Reference"), attr=ESRI_ATTR, max_zoom=16,
+                         name="labels").add_to(m)
+    m.get_root().header.add_child(folium.Element(f"<style>{css}</style>"))
+    return m
+
+
+def legend_box(title, items):
+    rows = "".join(f'<div style="margin-top:4px"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;'
+                   f'background:{c};margin-right:7px"></span>{l}</div>' for c, l in items)
+    return (f'<div style="position:fixed;bottom:16px;left:14px;z-index:9999;background:rgba(10,18,32,.9);border:1px solid #20334B;'
+            f'border-radius:9px;padding:9px 12px;font:11px Inter,Arial,sans-serif;color:#B7C5D5">'
+            f'<div style="font-size:9px;letter-spacing:1px;color:#7388A0;font-weight:600">{title.upper()}</div>{rows}</div>')
+
+
+def alert_family(alert_type):
+    t = str(alert_type or "")
+    if t.startswith(OFFICIAL_ALERT_PREFIX):
+        return "Official (Met Service)"
+    if t in LIVE_ALERT_TYPES:
+        return "Live forecast"
+    if t == "Critical infrastructure disruption advisory":
+        return "Operational status"
+    return "Stored exposure data"
+
+
+# ---------------------------------------------------------------------
 # DATA
 # ---------------------------------------------------------------------
+def _canonical_env(environmental, facilities):
+    """
+    One observation per facility and date.
+
+    The archive holds each facility under two ID schemes (JAM-001 and
+    ARES-JAM-001). Left alone, every exposure figure is counted twice and the
+    register is joined to the older set of dates. This maps both onto the
+    register's facility_id and keeps the most recently retrieved row.
+    """
+    env_df = environmental.copy() if isinstance(environmental, pd.DataFrame) else pd.DataFrame()
+    if env_df.empty or "facility_id" not in env_df:
+        return env_df
+    mapping = {}
+    if {"ares_asset_id", "facility_id"}.issubset(facilities.columns):
+        mapping = dict(zip(facilities["ares_asset_id"].astype(str), facilities["facility_id"].astype(str)))
+    env_df["facility_id"] = env_df["facility_id"].astype(str).map(lambda v: mapping.get(v, v))
+    order = [c for c in ("facility_id", "date", "retrieved_at_utc") if c in env_df.columns]
+    env_df = env_df.sort_values(order)
+    return env_df.drop_duplicates(["facility_id", "date"], keep="last").reset_index(drop=True)
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def load_ares_data():
     facilities = load_facilities()
-    integrated = add_assessment_explanations(assess_integrated_risk())
-    alerts = generate_alerts(integrated)
-    environmental = load_environmental_data()
+    environmental = _canonical_env(load_environmental_data(), facilities)
     indicators = get_latest_facility_indicators(environmental)
-    exposure = assess_facility_exposure()
+    exposure = assess_facility_exposure(indicators)
     vulnerability = assess_infrastructure_vulnerability()
+    integrated = add_assessment_explanations(assess_integrated_risk(exposure, vulnerability))
+    if "ares_asset_id" in integrated.columns and "date" in integrated.columns:
+        integrated = (integrated.sort_values("date")
+                      .drop_duplicates("ares_asset_id", keep="last")
+                      .reset_index(drop=True))
+    alerts = generate_alerts(integrated)
     return facilities, integrated, alerts, environmental, indicators, exposure, vulnerability, datetime.now(JM_TZ)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def sync_alert_store(engine_alerts, forecast_alerts, official_alerts, engine_ok, forecast_ok, official_ok):
+    """
+    Save generated alerts to the managed alert register and close 'New' alerts
+    whose condition has cleared. A feed that failed to refresh is never treated
+    as 'all clear': its alerts are left untouched.
+    """
+    result = {"saved": 0, "closed": 0, "error": None}
+    try:
+        frames = [d for d in (engine_alerts, forecast_alerts, official_alerts) if d is not None and not d.empty]
+        if frames:
+            result["saved"] = sync_generated_alerts(pd.concat(frames, ignore_index=True)) or 0
+        # Data-quality notices are now summarised, not created per facility.
+        result["closed"] += resolve_cleared_alerts(
+            None, scope_types=DATA_QUALITY_ALERT_TYPES,
+            reason="Reclassified: data-quality notices are summarised on the Alerts page.")
+        if engine_ok:
+            result["closed"] += resolve_cleared_alerts(
+                engine_alerts, scope_types=ENGINE_ALERT_TYPES - DATA_QUALITY_ALERT_TYPES)
+        if forecast_ok:
+            result["closed"] += resolve_cleared_alerts(forecast_alerts, scope_types=LIVE_ALERT_TYPES)
+        if official_ok:
+            result["closed"] += resolve_cleared_alerts(official_alerts, scope_prefixes=(OFFICIAL_ALERT_PREFIX,))
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -360,12 +636,106 @@ def next_24_hour_slice(hourly, current):
 
 
 try:
-    (facilities, integrated, alerts, environmental, indicators,
+    (facilities, integrated, engine_alerts_all, environmental, indicators,
      exposure, vulnerability, loaded_at) = load_ares_data()
 except Exception as exc:
     st.error(f"ARES could not load its data modules: {exc}")
     st.exception(exc)
     st.stop()
+
+# ---------------------------------------------------------------------
+# LIVE FEEDS -> FACILITY ALERTS
+# ---------------------------------------------------------------------
+weather_live = load_jamaica_weather(7)
+cap_status = official_alerts_status()
+live_alerts, forecast_summary, official_summary = generate_live_alerts(facilities, weather_live, cap_status)
+
+if engine_alerts_all.empty:
+    engine_alerts = engine_alerts_all
+    dq_alerts = engine_alerts_all
+else:
+    _dq = engine_alerts_all["alert_type"].isin(DATA_QUALITY_ALERT_TYPES)
+    engine_alerts = engine_alerts_all[~_dq].reset_index(drop=True)
+    dq_alerts = engine_alerts_all[_dq].reset_index(drop=True)
+
+_live_frames = [d for d in (engine_alerts, live_alerts) if not d.empty]
+alerts = pd.concat(_live_frames, ignore_index=True) if _live_frames else engine_alerts.iloc[0:0].copy()
+if not alerts.empty and "priority" in alerts:
+    alerts = (alerts.assign(_sev=alerts["priority"].map(SEVERITY_ORDER).fillna(0))
+              .sort_values("_sev", ascending=False, kind="stable").drop(columns="_sev").reset_index(drop=True))
+
+forecast_alerts_df = live_alerts[live_alerts["alert_type"].isin(LIVE_ALERT_TYPES)] if not live_alerts.empty else live_alerts
+official_alerts_df = (live_alerts[live_alerts["alert_type"].astype(str).str.startswith(OFFICIAL_ALERT_PREFIX)]
+                      if not live_alerts.empty else live_alerts)
+
+alert_sync = sync_alert_store(
+    engine_alerts, forecast_alerts_df, official_alerts_df,
+    not integrated.empty, forecast_summary["status"] == "ok", official_summary["status"] == "ok",
+)
+
+n_alerts = int(alerts["priority"].isin(ACTIONABLE).sum()) if "priority" in alerts else 0
+n_info = len(alerts) - n_alerts
+hi_alerts = int(alerts["priority"].isin({"Warning", "Critical"}).sum()) if "priority" in alerts else 0
+
+dq_counts = dq_alerts["alert_type"].value_counts().to_dict() if not dq_alerts.empty else {}
+obs_latest = pd.to_datetime(environmental["date"], errors="coerce").max() if (
+    isinstance(environmental, pd.DataFrame) and not environmental.empty and "date" in environmental) else pd.NaT
+obs_age_days = (datetime.now(JM_TZ).date() - obs_latest.date()).days if pd.notna(obs_latest) else None
+
+
+def feed_banners(compact=False):
+    """Honest status line for every live data source."""
+    if obs_age_days is None:
+        banner("amber", "No facility environmental observations stored",
+               "Stored exposure scores and exposure alerts cannot be produced. Use the NASA POWER update on the Weather page.")
+    elif obs_age_days > 3:
+        banner("amber", f"Facility exposure data is {obs_age_days} days old",
+               f"Newest NASA POWER observation: {obs_latest:%d %b %Y}. Exposure scores, the Predictive Risk layer and stored-data "
+               "alerts reflect that date, not today. Update the archive from the Weather page.")
+    if forecast_summary["status"] != "ok":
+        banner("amber", "Live forecast unavailable",
+               "Forecast-based advisories were not refreshed. This is not an all-clear: check the Jamaica Met Service directly.")
+    if official_summary["status"] != "ok":
+        banner("amber", "Official alert feed unavailable",
+               "Jamaica Met Service alerts could not be read. This is not an all-clear: check SmartAlert directly.")
+    elif not compact and official_summary["official_alert_count"] == 0 and forecast_summary["status"] == "ok":
+        banner("green", "Live feeds connected",
+               f"{forecast_summary['message']} Official Jamaica Met Service feed: no active alerts returned.")
+
+
+def live_context_for(parish):
+    """Live context for one parish, labelled so it cannot be mistaken for an observation."""
+    context = {}
+    record = (weather_live.get("parishes") or {}).get(str(parish)) if weather_live else None
+    if record and forecast_summary["status"] == "ok":
+        s = parish_forecast_summary(record)
+        context["live_forecast_context"] = {
+            "source": "Open-Meteo model forecast (NOT an observation and NOT an official warning)",
+            "retrieved_jamaica_time": weather_live.get("fetched_at_jamaica"),
+            "parish": str(parish),
+            "reference_location": record.get("reference"),
+            "forecast_rain_next_24h_mm": s["rain_24h_mm"],
+            "forecast_max_gust_next_24h_kmh": s["max_gust_kmh"],
+        }
+    else:
+        context["live_forecast_context"] = {"status": "Live forecast unavailable when this assessment was generated"}
+    if official_summary["status"] == "ok":
+        key = str(parish).lower().replace(".", "").replace(" ", "")
+        relevant = [
+            {"event": a.get("event"), "severity": a.get("severity"), "headline": a.get("headline"),
+             "areas": a.get("areas"), "expires": a.get("expires")}
+            for a in (cap_status.get("alerts") or [])
+            if not a.get("areas") or key in " ".join(a["areas"]).lower().replace(".", "").replace(" ", "")
+        ]
+        context["official_weather_alerts"] = {
+            "source": "Jamaica Meteorological Service CAP feed",
+            "active_for_parish": relevant or "None active for this parish",
+        }
+    else:
+        context["official_weather_alerts"] = {
+            "status": "Official alert feed unavailable when this assessment was generated; absence of alerts must not be assumed"}
+    return context
+
 
 total = len(facilities)
 operational = int((facilities["operational_status"] == "Operational").sum())
@@ -433,7 +803,6 @@ def open_simulation():
 # ---------------------------------------------------------------------
 # SIDEBAR
 # ---------------------------------------------------------------------
-n_alerts = len(alerts)
 badge = f"{n_alerts:02d}" if n_alerts < 100 else "99+"
 st.markdown(f"""<style>
 [data-testid="stSidebar"] [class*="st-key-nav_Alerts"] button::after{{content:"{badge}";position:absolute;right:12px;top:50%;
@@ -451,7 +820,7 @@ with st.sidebar:
             st.button(name, key=f"nav_{name}", type=kind, on_click=set_page, args=(name,))
     st.markdown('<div style="height:4vh"></div>', unsafe_allow_html=True)
     st.markdown(H(f'''<div class="side-card"><div class="a">● DATA MODULES LOADED</div>
-    <div class="b">Last sync {loaded_at:%H:%M:%S} EST</div><div class="c">Research build v0.7</div></div>
+    <div class="b">Last sync {loaded_at:%H:%M:%S} UTC−5</div><div class="c">Research build v0.8</div></div>
     <div class="side-help">{svg("help", 17)}Help &amp; documentation</div>
     <div class="side-tag">Atmospheric Risk &amp;Emergency System</div>'''), unsafe_allow_html=True)
 
@@ -467,6 +836,11 @@ st.markdown(H(f'''<div class="topbar"><div class="tb-l"><div><div class="tb-k">W
 <div class="bell">{svg("bell", 20)}<i></i></div>
 <div class="user">{svg("user", 22)}<div><b>Duty Analyst</b><small>Research Team</small></div></div></div></div>'''),
             unsafe_allow_html=True)
+
+
+_flash = st.session_state.pop("ares_flash", None)
+if _flash:
+    banner("green", "Saved", esc(_flash))
 
 
 # ---------------------------------------------------------------------
@@ -499,17 +873,7 @@ def legend_html(mode):
 
 
 def build_map(df, mode, big=False):
-    m = folium.Map(location=[18.1096, -77.2975], zoom_start=8, tiles=None, control_scale=True, max_zoom=16)
-    css = ".leaflet-container{background:#0B1424!important}"
-    if BASEMAP == "osm_dark":
-        css += ".leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.85) contrast(.9) saturate(.5)}"
-        folium.TileLayer(tiles="https://tile.openstreetmap.org/{z}/{x}/{y}.png", attr="© OpenStreetMap contributors",
-                         max_zoom=16, name="basemap").add_to(m)
-    else:
-        folium.TileLayer(tiles=ESRI.format(layer="World_Dark_Gray_Base"), attr=ESRI_ATTR, max_zoom=16, name="basemap").add_to(m)
-        folium.TileLayer(tiles=ESRI.format(layer="World_Dark_Gray_Reference"), attr=ESRI_ATTR, max_zoom=16,
-                         name="labels").add_to(m)
-    m.get_root().header.add_child(folium.Element(f"<style>{css}</style>"))
+    m = base_map([18.1096, -77.2975], 8)
     if os.path.exists(PARISH_GEOJSON):
         try:
             with open(PARISH_GEOJSON, encoding="utf-8") as fh:
@@ -523,7 +887,9 @@ def build_map(df, mode, big=False):
         color = marker_color(r, mode)
         loc = [r["latitude"], r["longitude"]]
         popup = (f"<b>{esc(r.get('facility_name'))}</b><br>{esc(r.get('sector'))} · {esc(r.get('parish'))}<br>"
-                 f"Status: {esc(r.get('operational_status'))}<br><i>Candidate record; verification pending.</i>")
+                 f"Status: {esc(r.get('operational_status'))} · {esc(fmt_cell(r.get('status_freshness')))}<br>"
+                 f"As of: {esc(fmt_cell(r.get('status_as_of')))} ({esc(fmt_cell(r.get('status_basis')))})<br>"
+                 "<i>Candidate record; verification pending.</i>")
         folium.CircleMarker(loc, radius=13, color=color, weight=0, fill=True, fill_color=color, fill_opacity=.16).add_to(m)
         if priority_id is not None and r.get("facility_id") == priority_id:
             folium.CircleMarker(loc, radius=15, color="#E9B44C", weight=1.6, fill=False).add_to(m)
@@ -712,20 +1078,16 @@ def priority_html(limit=6):
 
 
 def alerts_html(limit=5):
-    if alerts.empty:
-        return '<div class="note">No alerts currently generated.</div>'
-    pcol = pick(alerts, ["priority", "severity", "level"])
-    tcol = pick(alerts, ["title", "alert_title", "headline", "alert_type", "type", "message", "summary"])
-    scol = pick(alerts, ["message", "description", "details", "facility_name", "parish", "facility_id"])
+    if alerts.empty or not n_alerts:
+        return '<div class="note">No advisories, warnings or critical alerts are currently generated.</div>'
     out = ""
-    for _, r in alerts.head(limit).iterrows():
-        p = str(r[pcol]) if pcol else "INFO"
-        lab = {"high": "HIGH", "critical": "CRIT", "medium": "MOD", "moderate": "MOD", "low": "LOW"}.get(p.lower(), p.upper()[:4])
-        col = "#F07178" if lab in ("HIGH", "CRIT") else "#E9B44C" if lab == "MOD" else "#4CC9E0"
-        title = str(r[tcol]) if tcol else "Advisory"
-        subt = str(r[scol]) if scol and scol != tcol else ""
-        out += (f'<div class="al"><div class="d" style="background:{col}"></div><div><div class="p" style="color:{col}">{esc(lab)}</div>'
-                f'<div class="t">{esc(title[:70])}</div><div class="s">{esc(subt[:90])}</div></div></div>')
+    for _, r in alerts[alerts["priority"].isin(ACTIONABLE)].head(limit).iterrows():
+        p = str(r.get("priority"))
+        col = PRIORITY_COLOR.get(p, "#4CC9E0")
+        title = str(r.get("alert_type") or "Advisory")
+        subt = " · ".join(str(x) for x in (r.get("facility_name"), r.get("parish")) if pd.notna(x))
+        out += (f'<div class="al"><div class="d" style="background:{col}"></div><div><div class="p" style="color:{col}">{esc(p.upper())}'
+                f' · {esc(alert_family(title))}</div><div class="t">{esc(title[:70])}</div><div class="s">{esc(subt[:90])}</div></div></div>')
     return H(out)
 
 
@@ -735,14 +1097,14 @@ def alerts_html(limit=5):
 if page == "Overview":
     page_header("National Intelligence Overview",
                 "Environmental awareness. Infrastructure resilience.")
+    feed_banners()
     avail = f"{operational / total * 100:.1f}% reported operational" if total else "No records"
-    hi_alerts = int(alerts["priority"].astype(str).str.lower().isin(["high", "critical"]).sum()) if "priority" in alerts else 0
     kpi_row([
-        ("Facilities in register", total, f"Across {n_parishes} parishes · verification varies", "#4CC9E0", "building"),
+        ("Facilities in register", total, f"Across {n_parishes} parishes · {unverified} coordinates unverified", "#4CC9E0", "building"),
         ("Operational", operational, avail, "#35D399", "grid"),
         ("Disrupted", disrupted, f"{degraded} degraded · {offline} offline", "#E9B44C", "warn"),
         ("Elevated exposure", elevated, f"{high_exp} high or very high", "#E9B44C", "warn"),
-        ("Active alerts", f"{n_alerts:02d}", f"{hi_alerts} high · {n_alerts - hi_alerts} other", "#F07178", "bell"),
+        ("Active alerts", f"{n_alerts:02d}", f"{hi_alerts} warning/critical · {n_info} information", "#F07178", "bell"),
     ])
 
     left, right = st.columns([2.45, 1], gap="medium")
@@ -809,8 +1171,16 @@ elif page == "Intelligence Map":
         st_folium(build_map(data, mode, big=True), use_container_width=True, height=620, key="ares_full_map", returned_objects=[])
         st.caption(f"{len(data)} candidate records shown · {mode} layer. Facility inventory coordinates are used; "
                    "environmental layers are not spatially interpolated.")
-    box = card("maptable", "Facility records", "Filtered inventory")
-    with box:
+    box = card("maptable", "Facility records", f"{len(data)} filtered records · status age shown so old statuses are visible")
+    box.markdown(html_table(
+        data,
+        columns=["facility_id", "facility_name", "sector", "parish", "operational_status", "status_freshness",
+                 "status_as_of", "combined_exposure", "score100", "coordinate_confidence"],
+        headers={"facility_id": "ID", "facility_name": "Facility", "operational_status": "Status",
+                 "status_freshness": "Status age", "status_as_of": "Status as of",
+                 "combined_exposure": "Exposure", "score100": "Score", "coordinate_confidence": "Coordinates"},
+        limit=100, num_cols=("score100",)), unsafe_allow_html=True)
+    with st.expander("All register columns"):
         show_df(data)
 
 elif page == "Weather":
@@ -889,13 +1259,38 @@ elif page == "Weather":
         box = card("wx_live_national", "Parish conditions and forecast",
                    "All Jamaica parishes · values are at representative town locations")
         with box:
-            st.dataframe(pd.DataFrame(summary_rows).sort_values("Forecast rain next 24h mm", ascending=False, na_position="last"),
-                         use_container_width=True, hide_index=True)
+            st.markdown(html_table(
+                pd.DataFrame(summary_rows).sort_values("Forecast rain next 24h mm", ascending=False, na_position="last"),
+                limit=14, num_cols=("Temperature °C", "Rain now mm", "Forecast rain next 24h mm",
+                                    "Forecast max daily rain mm", "Wind km/h", "Gust km/h", "Humidity %")),
+                unsafe_allow_html=True)
+
+        box = card("wx_fac_impact", "Facilities under live forecast advisories",
+                   "Next 24 hours · screening thresholds, not official warnings")
+        _fa_rows = []
+        for _pname, _prec in parish_records.items():
+            _s = parish_forecast_summary(_prec)
+            _hit = forecast_alerts_df[forecast_alerts_df["parish"].astype(str) == _pname] if not forecast_alerts_df.empty else forecast_alerts_df
+            _top = ""
+            if len(_hit):
+                _top = max(_hit["priority"], key=lambda p: SEVERITY_ORDER.get(p, 0))
+            _fa_rows.append({"Parish": _pname, "Facilities flagged": int(_hit["ares_asset_id"].nunique()) if len(_hit) else 0,
+                             "priority": _top or "—", "Rain next 24h (mm)": _s["rain_24h_mm"],
+                             "Strongest gust (km/h)": _s["max_gust_kmh"]})
+        _fa = pd.DataFrame(_fa_rows).sort_values(["Facilities flagged", "Rain next 24h (mm)"], ascending=False)
+        if forecast_alerts_df.empty:
+            box.markdown('<div class="note">No parish crosses an advisory threshold in the next 24 hours '
+                         '(25 mm rain or 60 km/h gusts). This is a model forecast, not an all-clear.</div>', unsafe_allow_html=True)
+        box.markdown(html_table(_fa, columns=["Parish", "Facilities flagged", "priority", "Rain next 24h (mm)", "Strongest gust (km/h)"],
+                                headers={"priority": "Highest priority"},
+                                num_cols=("Facilities flagged", "Rain next 24h (mm)", "Strongest gust (km/h)")),
+                     unsafe_allow_html=True)
 
         box = card("wx_parish_map", "Jamaica parish weather map",
                    "Markers show the representative reference-town points, not parish boundaries")
         with box:
-            weather_map = folium.Map(location=[18.15, -77.35], zoom_start=8, tiles="OpenStreetMap", control_scale=True)
+            weather_map = base_map([18.15, -77.35], 8)
+            rain_by_parish = {r["Parish"]: r["Forecast rain next 24h mm"] for r in summary_rows}
             for parish_name, record in parish_records.items():
                 current = record.get("current", {})
                 lat, lon = record.get("latitude"), record.get("longitude")
@@ -913,10 +1308,14 @@ elif page == "Weather":
                 popup_html = (f"<b>{esc(parish_name)}</b><br>{esc(record.get('reference', ''))}"
                               f"<br>{esc(record.get('current_description', ''))}"
                               f"<br>{esc(temp_label)}<br>Wind: {esc(wind_label)}")
-                folium.CircleMarker(location=[lat, lon], radius=7, color="#4CC9E0",
-                                   fill=True, fill_color="#4CC9E0", fill_opacity=0.9,
-                                   tooltip=f"{parish_name} · {temp_label}",
+                _rv = rain_by_parish.get(parish_name)
+                _col = next(c for lim, c, _ in RAIN_BINS if (_rv if _rv is not None else 0) < lim)
+                folium.CircleMarker(location=[lat, lon], radius=8, color=_col,
+                                   fill=True, fill_color=_col, fill_opacity=0.9,
+                                   tooltip=f"{parish_name} · {temp_label} · rain next 24h: {fmt_cell(_rv)} mm",
                                    popup=folium.Popup(popup_html, max_width=260)).add_to(weather_map)
+            weather_map.get_root().html.add_child(folium.Element(legend_box(
+                "Forecast rain, next 24 h", [(c, l) for _, c, l in RAIN_BINS])))
             st_folium(weather_map, use_container_width=True, height=430,
                       key="ares_weather_parish_map", returned_objects=[])
 
@@ -937,7 +1336,7 @@ elif page == "Weather":
                 })
                 if not daily_frame.empty:
                     daily_frame["Date"] = pd.to_datetime(daily_frame["Date"], errors="coerce")
-                    st.line_chart(daily_frame.set_index("Date")[["Maximum °C", "Minimum °C"]])
+                    themed_line(daily_frame, "Date", ["Maximum °C", "Minimum °C"], colors=["#F07178", "#4CC9E0"], y_title="°C")
                 else:
                     st.info("Daily temperature forecast is unavailable.")
         with right:
@@ -950,8 +1349,8 @@ elif page == "Weather":
                 })
                 if not rain_frame.empty:
                     rain_frame["Date"] = pd.to_datetime(rain_frame["Date"], errors="coerce")
-                    st.bar_chart(rain_frame.set_index("Date")[["Rainfall mm"]])
-                    st.dataframe(rain_frame, use_container_width=True, hide_index=True)
+                    themed_bar(rain_frame.rename(columns={"Rainfall mm": "rain"}), "Date", "rain", y_title="mm", tooltip_title="Rainfall mm")
+                    st.markdown(html_table(rain_frame, limit=8, num_cols=("Rainfall mm", "Rain probability %")), unsafe_allow_html=True)
                 else:
                     st.info("Daily rainfall forecast is unavailable.")
 
@@ -969,7 +1368,8 @@ elif page == "Weather":
                 "Condition": [weather_description(x) for x in selected_hourly.get("weather_code", [])[h_start:h_end]],
             })
             if not hourly_frame.empty:
-                st.dataframe(hourly_frame, use_container_width=True, hide_index=True)
+                st.markdown(html_table(hourly_frame, limit=24, num_cols=("Temperature °C", "Rain probability %", "Rain mm", "Wind km/h", "Gust km/h")),
+                            unsafe_allow_html=True)
             else:
                 st.info("Hourly forecast is unavailable.")
 
@@ -1039,10 +1439,11 @@ elif page == "Weather":
                         hist_frame["Date"] = pd.to_datetime(hist_frame["Date"], errors="coerce")
                         h1, h2 = st.columns(2)
                         with h1:
-                            st.line_chart(hist_frame.set_index("Date")[["Mean °C", "Maximum °C", "Minimum °C"]])
+                            themed_line(hist_frame, "Date", ["Mean °C", "Maximum °C", "Minimum °C"], colors=["#4CC9E0", "#F07178", "#B79CF0"], y_title="°C")
                         with h2:
-                            st.bar_chart(hist_frame.set_index("Date")[["Rain mm"]])
-                        st.dataframe(hist_frame, use_container_width=True, hide_index=True)
+                            themed_bar(hist_frame.rename(columns={"Rain mm": "rain"}), "Date", "rain", y_title="mm", tooltip_title="Rain mm")
+                        st.markdown(html_table(hist_frame, limit=40, num_cols=("Mean °C", "Maximum °C", "Minimum °C", "Rain mm", "Maximum wind km/h")),
+                                    unsafe_allow_html=True)
                     else:
                         st.info("No historical daily records were returned for this range.")
                     st.caption(hist.get("provider", "") + " · " + hist.get("attribution", ""))
@@ -1053,9 +1454,30 @@ elif page == "Weather":
             st.info("Choose a valid historical range ending at least 5 days before today.")
 
     # Preserve the existing NASA POWER archive and facility-linked indicators.
-    st.divider()
-    page_header("NASA POWER Environmental Archive",
-                "Existing daily gridded observations linked to facility coordinates. Retained as the original historical data layer.")
+    section_header("NASA POWER Environmental Archive",
+                   "Daily gridded observations linked to facility coordinates. This archive drives exposure scores and stored-data alerts.")
+
+    box = card("nasa_update", "Update the archive",
+               "Fetches the latest daily values for every facility. This can take a minute or two.")
+    with box:
+        if obs_age_days is None:
+            _age_text = "No observations are stored yet."
+        else:
+            _age_text = (f"Newest stored observation: {obs_latest:%d %b %Y} ({obs_age_days} days ago). "
+                         "NASA POWER normally trails real time by a few days.")
+        st.markdown(f'<div class="note">{esc(_age_text)}</div>', unsafe_allow_html=True)
+        if st.button("Update NASA POWER data now", key="btn_nasa_update"):
+            try:
+                with st.spinner("Contacting NASA POWER for each facility…"):
+                    st.session_state["nasa_update_result"] = run_environmental_update(max_age_hours=0)
+                st.cache_data.clear()
+                st.rerun()
+            except Exception as exc:
+                st.error(f"The update did not complete: {exc}")
+        _res = st.session_state.get("nasa_update_result")
+        if _res:
+            st.success(f"Last update: {_res.get('updated_facilities', 0)} facilities, "
+                       f"{_res.get('records_saved', 0)} observations saved.")
     if env.empty:
         st.warning("No NASA POWER environmental observations are stored yet.")
     else:
@@ -1073,27 +1495,31 @@ elif page == "Weather":
         with box:
             variable = st.selectbox("Environmental variable", numeric, format_func=lambda x: labels.get(x, x))
             trend = env.groupby("date")[variable].mean().reset_index().sort_values("date")
-            st.line_chart(trend.set_index("date"), color="#4CC9E0")
+            themed_line(trend, "date", [variable], colors=["#4CC9E0"], y_title=labels.get(variable, variable))
         box = card("wxrecent", "Recent observations", "Latest 30 rows")
         with box:
-            show_df(env.sort_values("date", ascending=False).head(30))
+            st.markdown(html_table(
+                env.sort_values("date", ascending=False).head(30),
+                columns=["facility_id", "date", "precipitation_mm_day", "temperature_c", "wind_speed_m_s",
+                         "relative_humidity_percent", "data_source"],
+                limit=30, num_cols=("precipitation_mm_day", "temperature_c", "wind_speed_m_s", "relative_humidity_percent")),
+                unsafe_allow_html=True)
         note("NASA POWER is a gridded reanalysis/satellite-derived product with a publication delay and relatively coarse spatial "
              "resolution. Nearby facilities may share similar grid-cell estimates. Rolling thresholds are preliminary and require "
              "local calibration.")
     if not indicators.empty:
-        box = card("wxind", "Latest facility environmental indicators")
-        with box:
+        box = card("wxind", "Latest facility environmental indicators", "Rolling rainfall and wind per facility")
+        box.markdown(html_table(
+            indicators,
+            columns=["facility_id", "date", "rainfall_3day_mm", "rainfall_7day_mm", "wind_7day_max_m_s",
+                     "rainfall_7day_class", "wind_7day_class"],
+            limit=70, num_cols=("rainfall_3day_mm", "rainfall_7day_mm", "wind_7day_max_m_s")), unsafe_allow_html=True)
+        with box.expander("All indicator columns"):
             show_df(indicators)
 
 
 
 elif page == "Infrastructure":
-
-    import sqlite3
-    from pathlib import Path
-    from datetime import datetime, timezone
-
-    ARES_DB = Path("Data/processed/ares_environmental.db")
 
     page_header(
         "Infrastructure Intelligence",
@@ -1106,13 +1532,21 @@ elif page == "Infrastructure":
     )
 
     data = fac if sector == "All" else fac[fac.sector == sector]
+    n_known = int((data.operational_status != "Unknown").sum())
+    n_aging = int(data["status_freshness"].isin(["Ageing", "Stale"]).sum()) if "status_freshness" in data else 0
 
     kpi_row([
         ("Facilities", len(data), sector if sector != "All" else "All sectors", "#4CC9E0", "building"),
         ("Operational", int((data.operational_status == "Operational").sum()), "Reported status", "#35D399", "grid"),
         ("Degraded / offline", int(data.operational_status.isin(["Degraded", "Offline"]).sum()), "Explicit records only", "#E9B44C", "warn"),
         ("Unknown status", int((data.operational_status == "Unknown").sum()), "Not assumed an outage", "#7F93AA", "warn"),
+        ("Status ageing / stale", n_aging, f"Older than {STATUS_CURRENT_DAYS} days", "#F07178" if n_aging else "#35D399", "bell"),
     ])
+
+    banner("cyan", "Status coverage",
+           f"{n_known} of {len(data)} facilities in this view have a recorded status. A recorded status is only as current as its date: "
+           f"it shows as Ageing after {STATUS_CURRENT_DAYS} days and Stale after {STATUS_STALE_DAYS}. "
+           "Unknown means no evidence has been recorded; it is neither an outage nor confirmation the facility is working.")
 
     # ---------------------------------------------------------
     # EVIDENCE REVIEW
@@ -1189,7 +1623,11 @@ elif page == "Infrastructure":
                     if p["ares_asset_id"] in visible_asset_ids
                 ]
 
-            st.metric("Pending proposals", len(pending))
+            st.markdown(
+                f'<div class="lbl">PENDING PROPOSALS</div>'
+                f'<div class="kpi-v" style="margin:0 0 6px">{len(pending)}</div>',
+                unsafe_allow_html=True,
+            )
 
             if pending:
                 proposal_options = {
@@ -1206,36 +1644,37 @@ elif page == "Infrastructure":
 
                 proposal = proposal_options[selected_label]
 
-                st.markdown("#### Proposal evidence")
-
-                st.write("**Asset:**", proposal["facility_name"])
-                st.write("**ARES asset ID:**", proposal["ares_asset_id"])
-                st.write("**Parish:**", proposal["parish"])
-                st.write("**Source asset ID:**", proposal["source_asset_id"])
-                st.write("**Source asset name:**", proposal["source_name"])
-                st.write("**Current master status:**", proposal["current_status"])
-                st.write("**Source-reported status:**", proposal["source_reported_status"])
-                st.write("**Proposed status:**", proposal["proposed_status"])
-                st.write("**Proposal match confidence:**", proposal["match_confidence"])
-                st.write("**Proposal match method:**", proposal["match_method"])
-                st.write("**Asset crosswalk confidence:**", proposal["crosswalk_confidence"])
-                st.write("**Asset crosswalk method:**", proposal["crosswalk_method"])
-                identity_confirmed = str(proposal["crosswalk_confidence"]).strip().lower() in {"confirmed", "high"}
-                if identity_confirmed:
-                    st.success("Asset identity mapping meets the approval threshold.")
-                else:
-                    st.warning(
-                        "Approval is blocked: the ARES-to-source asset identity is "
-                        f"{proposal['crosswalk_confidence']}. Confirm the crosswalk first. "
-                        "You may still reject this proposal."
-                    )
-                st.write("**Review notes:**", proposal["review_notes"])
-                st.write("**Source document:**", proposal["source_document"])
-                st.write("**Document audit date:**", proposal["document_audit_date"])
+                st.markdown('<div class="lbl">PROPOSAL EVIDENCE</div>', unsafe_allow_html=True)
+                st.markdown(kv_block([
+                    ("Asset", proposal["facility_name"]),
+                    ("ARES asset ID", proposal["ares_asset_id"]),
+                    ("Parish", proposal["parish"]),
+                    ("Source asset ID", proposal["source_asset_id"]),
+                    ("Source asset name", proposal["source_name"]),
+                    ("Current master status", proposal["current_status"]),
+                    ("Source-reported status", proposal["source_reported_status"]),
+                    ("Proposed status", proposal["proposed_status"]),
+                    ("Proposal match confidence", proposal["match_confidence"]),
+                    ("Proposal match method", proposal["match_method"]),
+                    ("Asset crosswalk confidence", proposal["crosswalk_confidence"]),
+                    ("Asset crosswalk method", proposal["crosswalk_method"]),
+                    ("Source document", proposal["source_document"]),
+                    ("Document audit date", proposal["document_audit_date"]),
+                ]), unsafe_allow_html=True)
+                if proposal["review_notes"]:
+                    note(f"<b>Review notes:</b> {esc(proposal['review_notes'])}")
                 st.caption(
                     "The document audit date is not necessarily the date the "
                     "facility's operational status was last checked."
                 )
+
+                identity_confirmed = str(proposal["crosswalk_confidence"]).strip().lower() in {"confirmed", "high"}
+                if identity_confirmed:
+                    banner("green", "Identity check passed", "Asset identity mapping meets the approval threshold.")
+                else:
+                    banner("amber", "Approval blocked",
+                           f"The ARES-to-source asset identity is {esc(proposal['crosswalk_confidence'])}. "
+                           "Confirm the crosswalk first. You may still reject this proposal.")
 
                 reviewer = st.text_input(
                     "Reviewer name or role",
@@ -1334,6 +1773,17 @@ elif page == "Infrastructure":
                                         proposal["ares_asset_id"]
                                     ))
 
+                                    record_status_history(
+                                        con,
+                                        proposal["ares_asset_id"],
+                                        proposal["current_status"],
+                                        proposal["proposed_status"],
+                                        evidence_source=source_label,
+                                        verified_date=None,
+                                        changed_by=reviewer.strip(),
+                                        method="Reviewed proposal",
+                                    )
+
                                 con.execute("""
                                     UPDATE operational_status_proposals
                                     SET review_state = ?,
@@ -1351,27 +1801,23 @@ elif page == "Infrastructure":
                                 ))
 
                             st.cache_data.clear()
-                            st.success(
-                                f"Proposal {proposal['proposal_id']} {decision.lower()}."
-                            )
+                            st.session_state["ares_flash"] = f"Proposal {proposal['proposal_id']} {decision.lower()}."
                             st.rerun()
 
                         except Exception as exc:
                             st.error(f"Could not process proposal: {exc}")
 
             else:
-                st.success(
-                    "There are no pending proposals for this sector."
-                )
+                banner("green", "Queue clear", "There are no pending proposals for this sector.")
 
             if history:
-                st.markdown("#### Recent review decisions")
-                history_rows = [dict(row) for row in history]
-                st.dataframe(
-                    history_rows,
-                    use_container_width=True,
-                    hide_index=True
-                )
+                st.markdown('<div class="lbl" style="margin-top:14px">RECENT REVIEW DECISIONS</div>', unsafe_allow_html=True)
+                st.markdown(html_table(
+                    pd.DataFrame([dict(row) for row in history]),
+                    columns=["proposal_id", "facility_name", "proposed_status", "review_state", "reviewed_by", "reviewed_at_utc"],
+                    headers={"proposal_id": "ID", "facility_name": "Facility", "proposed_status": "Proposed",
+                             "review_state": "Decision", "reviewed_by": "Reviewer", "reviewed_at_utc": "Reviewed (UTC)"},
+                    limit=20), unsafe_allow_html=True)
 
         except Exception as exc:
             st.error(f"Could not load evidence proposals: {exc}")
@@ -1383,7 +1829,7 @@ elif page == "Infrastructure":
     box = card(
         "status_update",
         "Manual status update",
-        "Record a status change with its supporting evidence."
+        "Record a status change with its supporting evidence. Every change is kept in the status history."
     )
 
     with box:
@@ -1402,7 +1848,7 @@ elif page == "Infrastructure":
 
                 new_status = st.selectbox(
                     "Operational status",
-                    ["Unknown", "Operational", "Degraded", "Offline"]
+                    ["Select status…", "Unknown", "Operational", "Degraded", "Offline"]
                 )
 
                 evidence_source = st.text_input(
@@ -1415,13 +1861,12 @@ elif page == "Infrastructure":
                     value=datetime.now(JM_TZ).date()
                 )
 
-                submitted = st.form_submit_button(
-                    "Save status update",
-                    use_container_width=True
-                )
+                submitted = st.form_submit_button("Save status update")
 
                 if submitted:
-                    if new_status != "Unknown" and not evidence_source.strip():
+                    if new_status == "Select status…":
+                        st.error("Choose the status to record. Nothing was changed.")
+                    elif new_status != "Unknown" and not evidence_source.strip():
                         st.error(
                             "Provide an evidence source before recording this status."
                         )
@@ -1435,7 +1880,7 @@ elif page == "Infrastructure":
                             )
 
                             st.cache_data.clear()
-                            st.success("Facility status saved.")
+                            st.session_state["ares_flash"] = "Facility status saved and added to the status history."
                             st.rerun()
 
                         except Exception as exc:
@@ -1443,20 +1888,104 @@ elif page == "Infrastructure":
         else:
             st.info("No facilities are available for this sector.")
 
+    box = card("status_history", "Status history", "Every recorded change, newest first")
+    try:
+        _hist = get_status_history(15)
+    except Exception as exc:
+        _hist = pd.DataFrame()
+        box.error(f"Could not load status history: {exc}")
+    box.markdown(html_table(
+        _hist,
+        columns=["changed_at_utc", "facility_name", "previous_status", "new_status", "method", "changed_by", "evidence_source"],
+        headers={"changed_at_utc": "Changed (UTC)", "facility_name": "Facility", "previous_status": "From",
+                 "new_status": "To", "method": "Method", "changed_by": "By", "evidence_source": "Evidence"},
+        limit=15, empty="No status changes have been recorded yet. Changes made from now on appear here."),
+        unsafe_allow_html=True)
+
+    # ---------------------------------------------------------
+    # DRAINAGE EVIDENCE
+    # ---------------------------------------------------------
+
+    box = card(
+        "drainage_entry",
+        "Drainage evidence",
+        "Unknown drainage is never scored as safe. Record a condition with its source so the vulnerability score can complete."
+    )
+
+    with box:
+        try:
+            _drain = load_facility_drainage()
+            _with_source = int(_drain["drainage_source"].fillna("").astype(str).str.strip().ne("").sum()) if not _drain.empty else 0
+        except Exception:
+            _with_source = 0
+        st.caption(f"Facilities with drainage evidence that names a source: {_with_source} of {len(fac)}.")
+
+        _drain_ids = data["facility_id"].dropna().astype(str).tolist()
+        if _drain_ids:
+            with st.form("drainage_form"):
+                drain_id = st.selectbox(
+                    "Facility", _drain_ids, key="drain_fac",
+                    format_func=lambda fid: (
+                        f"{fid} — {data.loc[data.facility_id.astype(str) == fid, 'facility_name'].iloc[0]}"
+                    )
+                )
+                dc1, dc2 = st.columns(2)
+                drain_condition = dc1.selectbox("Drainage condition", ["Select condition…", "Unknown", "Good", "Fair", "Poor"])
+                drain_confidence = dc2.selectbox("Confidence", ["Unverified", "Low", "Medium", "High"])
+                drain_source = st.text_input(
+                    "Evidence source",
+                    placeholder="e.g. Site inspection report, operator drainage survey, dated photograph"
+                )
+                drain_notes = st.text_area("Notes (optional)")
+                drain_submit = st.form_submit_button("Save drainage evidence")
+
+                if drain_submit:
+                    if drain_condition == "Select condition…":
+                        st.error("Choose the drainage condition to record. Nothing was changed.")
+                    elif drain_condition != "Unknown" and not drain_source.strip():
+                        st.error("Name the evidence source before recording a drainage condition.")
+                    else:
+                        try:
+                            update_facility_drainage(
+                                drain_id, drain_condition,
+                                drain_source.strip() or None,
+                                drain_confidence, drain_notes.strip()
+                            )
+                            st.cache_data.clear()
+                            st.session_state["ares_flash"] = "Drainage evidence saved."
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not save drainage evidence: {exc}")
+
     # ---------------------------------------------------------
     # ASSET REGISTER
     # ---------------------------------------------------------
 
-    box = card("infra", "Asset register", "Candidate inventory")
-
-    with box:
+    box = card("infra", "Asset register", f"{len(data)} candidate records")
+    box.markdown(html_table(
+        data,
+        columns=["facility_id", "facility_name", "sector", "facility_type", "operator", "parish",
+                 "operational_status", "status_freshness", "status_as_of", "criticality", "coordinate_confidence"],
+        headers={"facility_id": "ID", "facility_name": "Facility", "facility_type": "Type",
+                 "operational_status": "Status", "status_freshness": "Status age",
+                 "status_as_of": "Status as of", "coordinate_confidence": "Coordinates"},
+        limit=100), unsafe_allow_html=True)
+    with box.expander("All register columns"):
         show_df(data)
 
     if not vulnerability.empty:
-        box = card("vuln", "Vulnerability evidence assessment")
-
-        with box:
-            show_df(vulnerability)
+        _vuln = vulnerability if sector == "All" else vulnerability[vulnerability.sector == sector]
+        box = card("vuln", "Vulnerability evidence assessment", "Missing evidence lowers completeness; it never lowers the risk")
+        box.markdown(html_table(
+            _vuln,
+            columns=["facility_name", "sector", "elevation_m", "drainage_condition", "flood_history",
+                     "vulnerability_evidence_status", "vulnerability_class"],
+            headers={"facility_name": "Facility", "elevation_m": "Elevation (m)", "drainage_condition": "Drainage",
+                     "flood_history": "Flood history", "vulnerability_evidence_status": "Evidence",
+                     "vulnerability_class": "Vulnerability"},
+            limit=100, num_cols=("elevation_m",)), unsafe_allow_html=True)
+        with box.expander("All vulnerability columns"):
+            show_df(_vuln)
 
     note(
         "Vulnerability scoring is incomplete when one or more required evidence "
@@ -1532,21 +2061,15 @@ elif page == "AI Intelligence":
                 facility_options[id_column] == selected_asset_id
             ].iloc[0]
 
-            info_cols = st.columns(3)
-            with info_cols[0]:
-                st.metric("ARES asset ID", selected_asset_id)
-            with info_cols[1]:
-                st.metric(
-                    "Parish",
-                    str(selected_row.get("parish", "Not recorded"))
-                    if pd.notna(selected_row.get("parish"))
-                    else "Not recorded",
-                )
-            with info_cols[2]:
-                st.metric(
-                    "Reported status",
-                    str(selected_row.get("operational_status", "Unknown")),
-                )
+            _parish_txt = str(selected_row.get("parish")) if pd.notna(selected_row.get("parish")) else "Not recorded"
+            _status_txt = str(selected_row.get("operational_status", "Unknown"))
+            _age_txt = selected_row.get("status_freshness")
+            kpi_row([
+                ("ARES asset ID", selected_asset_id, "Authoritative master ID", "#4CC9E0", "target"),
+                ("Parish", _parish_txt, "Facility location", "#4CC9E0", "building"),
+                ("Reported status", _status_txt, f"Status age: {_age_txt if pd.notna(_age_txt) else '—'}",
+                 STATUS_COLOR.get(_status_txt, GREY), "grid"),
+            ])
 
             st.caption(
                 "An assessment is generated only when you press the button. "
@@ -1565,7 +2088,11 @@ elif page == "AI Intelligence":
                 try:
                     with st.spinner("Collecting facility evidence and generating assessment…"):
                         evidence_package = get_facility_ai_evidence(selected_asset_id)
+                        if isinstance(evidence_package, dict):
+                            evidence_package = {**evidence_package, **live_context_for(selected_row.get("parish"))}
                         result = generate_facility_intelligence(evidence_package)
+                    st.session_state["ares_ai_evidence"] = evidence_package
+                    st.session_state["ares_ai_generated_at"] = datetime.now(JM_TZ).strftime("%d %b %Y %H:%M UTC−5")
                     st.session_state["ares_ai_result"] = result
                     st.session_state["ares_ai_result_asset_id"] = selected_asset_id
                     st.session_state["ares_ai_result_error"] = None
@@ -1592,20 +2119,14 @@ elif page == "AI Intelligence":
                 is_ai = result.get("mode") == "AI"
 
                 st.divider()
+                _stamp_ai = st.session_state.get("ares_ai_generated_at", "")
                 if is_ai:
-                    st.success("AI-generated assessment")
-                    st.caption(
-                        f"Provider: {result.get('provider') or 'Configured provider'} · "
-                        f"Model: {result.get('model') or 'Model not reported'}"
-                    )
+                    banner("green", "AI-generated assessment",
+                           f"Provider: {esc(result.get('provider') or 'Configured provider')} · "
+                           f"Model: {esc(result.get('model') or 'Model not reported')} · Generated {esc(_stamp_ai)}")
                 else:
-                    st.warning(
-                        "Rule-based fallback assessment — AI service unavailable"
-                    )
-                    st.caption(
-                        "This result is generated from explicit evidence checks. "
-                        "It is not an AI-generated interpretation."
-                    )
+                    banner("amber", "Rule-based fallback assessment — AI service unavailable",
+                           f"Generated from explicit evidence checks, not an AI interpretation · Generated {esc(_stamp_ai)}")
 
                 summary = assessment.get("assessment_summary")
                 if not summary:
@@ -1664,6 +2185,11 @@ elif page == "AI Intelligence":
                     with st.expander("Why the rule-based fallback was used"):
                         st.write(result["fallback_reason"])
 
+                with st.expander("Evidence package used for this assessment"):
+                    st.caption("Everything the assessment was given. Live forecast and official-alert context are labelled "
+                               "as forecast or advisory information, never as observations.")
+                    st.json(st.session_state.get("ares_ai_evidence", {}), expanded=False)
+
                 download_payload = {
                     "facility_id": selected_asset_id,
                     "service_result": result,
@@ -1694,27 +2220,123 @@ elif page == "AI Intelligence":
 elif page == "Risk Assessment":
     page_header("Risk Assessment",
                 "Environmental exposure combined with infrastructure vulnerability evidence, with missing evidence kept explicit.")
-    if "integrated_assessment_status" in integrated:
-        box = card("risk_int", "Integrated assessment",
-                   "Coverage is shown separately from risk · combined score withheld where evidence is incomplete")
+    feed_banners(compact=True)
+
+    n_fac = len(fac)
+    n_scored = int(fac["combined_exposure"].notna().sum()) if "combined_exposure" in fac else 0
+    vuln_ok = (int(vulnerability["vulnerability_evidence_status"].astype(str).str.startswith("Complete").sum())
+               if not vulnerability.empty and "vulnerability_evidence_status" in vulnerability else 0)
+    kpi_row([
+        ("Facilities with exposure score", n_scored, f"of {n_fac} in register", "#4CC9E0", "building"),
+        ("Elevated or higher", elevated, f"{high_exp} high or very high", "#E9B44C", "warn"),
+        ("Vulnerability evidence complete", vuln_ok, f"{n_fac - vuln_ok} incomplete", "#F07178" if vuln_ok < n_fac else "#35D399", "grid"),
+        ("Combined risk score", "Withheld", "Needs complete evidence and a validated method", "#7F93AA", "target"),
+    ])
+
+    banner("cyan", "How to read this page",
+           "Exposure describes the weather a facility's location has recently experienced. Vulnerability describes how the facility "
+           "and its site may respond. They are shown side by side and are not combined into one score, because the evidence is "
+           "incomplete and ARES has no validated combination method yet. Missing evidence lowers completeness; it never lowers risk.")
+
+    left, right = st.columns([1, 1], gap="medium")
+
+    with left:
+        box = card("risk_dist", "Exposure distribution", "Latest stored observations · screening bands, not probabilities")
         with box:
-            show_df(integrated)
-    if not exposure.empty:
-        box = card("risk_exp", "Environmental exposure screening")
-        with box:
-            show_df(exposure)
+            _levels = ["Low", "Moderate", "Elevated", "High", "Very High"]
+            _dist = pd.DataFrame({
+                "Level": _levels,
+                "Facilities": [int((fac["combined_exposure"] == lv).sum()) if "combined_exposure" in fac else 0 for lv in _levels],
+            })
+            _chart = alt.Chart(_dist).mark_bar(cornerRadiusTopRight=3, cornerRadiusBottomRight=3).encode(
+                y=alt.Y("Level:N", sort=_levels, axis=alt.Axis(title=None, labelColor="#B7C5D5", domain=False, ticks=False)),
+                x=alt.X("Facilities:Q", axis=_axis(title=None)),
+                color=alt.Color("Level:N", legend=None,
+                                scale=alt.Scale(domain=_levels, range=[RISK_COLOR[lv] for lv in _levels])),
+                tooltip=["Level:N", "Facilities:Q"],
+            ).properties(height=200)
+            show_chart(_chart)
+
+    with right:
+        box = card("risk_cov", "Evidence coverage", "What the vulnerability score is built from")
+        _comp = []
+        for label, column in [("Elevation", "elevation_vulnerability_score"),
+                              ("Drainage condition", "drainage_vulnerability_score"),
+                              ("Flood history", "flood_history_vulnerability_score"),
+                              ("Facility type sensitivity", "facility_type_vulnerability_score")]:
+            have = int(vulnerability[column].notna().sum()) if (not vulnerability.empty and column in vulnerability) else 0
+            _comp.append({"component": label, "recorded": have, "missing": n_fac - have,
+                          "coverage": f"{have / n_fac * 100:.0f}%" if n_fac else "—"})
+        box.markdown(html_table(pd.DataFrame(_comp), columns=["component", "recorded", "missing", "coverage"],
+                                headers={"component": "Evidence component"}, num_cols=("recorded", "missing", "coverage")),
+                     unsafe_allow_html=True)
+        box.caption("Drainage can be recorded on the Infrastructure page. Unknown is kept unscored; it is never treated as Good or Poor.")
+
+    _rank = fac.copy()
     if not vulnerability.empty:
-        box = card("risk_vuln", "Infrastructure vulnerability")
-        with box:
+        _rank = _rank.merge(
+            vulnerability[["facility_id", "vulnerability_evidence_status", "vulnerability_class"]].drop_duplicates("facility_id"),
+            on="facility_id", how="left")
+    _rank = _rank.sort_values("score100", ascending=False, na_position="last")
+
+    box = card("risk_rank", "Facility exposure ranking", "Highest environmental exposure first · not failure probability")
+    box.markdown(html_table(
+        _rank,
+        columns=["facility_name", "sector", "parish", "combined_exposure", "score100", "main_exposure_driver",
+                 "operational_status", "status_freshness", "vulnerability_evidence_status", "vulnerability_class"],
+        headers={"facility_name": "Facility", "combined_exposure": "Exposure", "score100": "Score",
+                 "main_exposure_driver": "Main driver", "operational_status": "Status",
+                 "status_freshness": "Status age", "vulnerability_evidence_status": "Vulnerability evidence",
+                 "vulnerability_class": "Vulnerability"},
+        limit=100, num_cols=("score100",)), unsafe_allow_html=True)
+
+    box = card("risk_why", "Why this facility has this assessment", "Pick a facility to see the evidence behind its result")
+    with box:
+        _names = dict(zip(_rank["facility_id"], _rank["facility_name"]))
+        _pick = st.selectbox("Facility", list(_rank["facility_id"]), key="risk_fac",
+                             format_func=lambda i: str(_names.get(i, i)), label_visibility="collapsed")
+        _fac_row = _rank[_rank["facility_id"] == _pick].iloc[0]
+        _int_row = integrated[integrated["ares_asset_id"] == _fac_row.get("ares_asset_id")] if "ares_asset_id" in integrated else pd.DataFrame()
+        _facts = [("Exposure level", _fac_row.get("combined_exposure")), ("Main driver", _fac_row.get("main_exposure_driver")),
+                  ("Operational status", _fac_row.get("operational_status")), ("Status age", _fac_row.get("status_freshness"))]
+        if not _int_row.empty:
+            _r0 = _int_row.iloc[0]
+            _facts += [("Observation date", fmt_cell(_r0.get("date"))),
+                       ("7-day rainfall (mm)", fmt_cell(_r0.get("rainfall_7day_mm"))),
+                       ("7-day max wind (m/s)", fmt_cell(_r0.get("wind_7day_max_m_s"))),
+                       ("Vulnerability evidence", _r0.get("vulnerability_evidence_status")),
+                       ("Assessment status", _r0.get("integrated_assessment_status"))]
+        st.markdown(kv_block(_facts), unsafe_allow_html=True)
+        if not _int_row.empty and "assessment_explanation" in _int_row:
+            st.markdown(f'<div class="why" style="margin-top:12px"><b>Explanation</b>{esc(_int_row.iloc[0]["assessment_explanation"])}</div>',
+                        unsafe_allow_html=True)
+
+    with st.expander("Full assessment data (all columns)"):
+        if "integrated_assessment_status" in integrated:
+            st.caption("Integrated assessment")
+            show_df(integrated)
+        if not exposure.empty:
+            st.caption("Environmental exposure screening")
+            show_df(exposure)
+        if not vulnerability.empty:
+            st.caption("Infrastructure vulnerability")
             show_df(vulnerability)
+
     note("These are preliminary research assessments, not validated probabilities of failure, engineering certifications or "
          "operational determinations. Exposure describes environmental conditions; it does not prove damage or service disruption.")
 
 elif page == "Simulation Centre":
     page_header("Scenario Simulation",
-                "Explore illustrative rainfall and wind inputs. This sandbox does not generate a forecast or validated impact prediction.")
+                "Explore hypothetical rainfall and wind inputs against the facility register. Scenarios are not forecasts and do not predict impacts.")
     st.session_state.setdefault("sm_rain", st.session_state.sim_rain)
     st.session_state.setdefault("sm_wind", st.session_state.sim_wind)
+
+    def reset_scenario():
+        st.session_state.sm_rain = 20
+        st.session_state.sm_wind = 70
+        st.session_state.sim_rain = 20
+        st.session_state.sim_wind = 70
+
     left, right = st.columns(2, gap="medium")
     with left:
         box = card("sim_in", "Scenario parameters", "Analyst-defined hypothetical conditions", right='<span class="tag" style="margin:0">SANDBOX</span>')
@@ -1723,695 +2345,421 @@ elif page == "Simulation Centre":
             rainfall = st.slider("Rainfall intensity (mm/h)", 0, 100, key="sm_rain")
             wind = st.slider("Sustained wind (km/h)", 0, 180, key="sm_wind")
             duration = st.select_slider("Scenario duration", options=[1, 3, 6, 12, 24], value=6, format_func=lambda x: f"{x} hours")
-            run = st.button("Run illustrative scenario", key="btn_run_sim")
+            st.button("Reset scenario", key="btn_reset_sim", on_click=reset_scenario)
             st.session_state.sim_rain, st.session_state.sim_wind = rainfall, wind
+
+    area = fac[fac["parish"].astype(str) == parish]
+    rain_total = rainfall * duration
+    wind_ms = wind / 3.6
+    r_score = rainfall_exposure_score(rain_total)
+    w_score = wind_exposure_score(wind_ms)
+    s_score = max(r_score, w_score)
+    s_level = classify_exposure(s_score)
+    s_driver = "Rainfall" if r_score >= w_score else "Wind"
+    s_color = RISK_COLOR.get(s_level, GREY)
+    baseline_elev = int(area["combined_exposure"].isin(["Elevated", "High", "Very High"]).sum()) if "combined_exposure" in area else 0
+
     with right:
-        box = card("sim_out", "Scenario output", "Transparent screening preview · not a forecast")
+        box = card("sim_out", "Scenario output", "Exposure screening for the hypothetical conditions · not a forecast")
         with box:
-            if run:
-                area = facilities[facilities.parish.astype(str) == parish]
-                baseline = int(integrated[integrated.facility_id.isin(area.facility_id)]["combined_exposure"]
-                               .isin(["Elevated", "High", "Very High"]).sum()) if "combined_exposure" in integrated else 0
-                rain_band = "High" if rainfall >= 25 else "Moderate" if rainfall >= 10 else "Low"
-                wind_band = "High" if wind >= 60 else "Moderate" if wind >= 30 else "Low"
-                st.markdown(H(f'''<div style="display:flex;gap:10px">
-                <div class="sc" style="flex:1"><small>Facilities in parish</small><div class="n">{len(area)}</div></div>
-                <div class="sc" style="flex:1"><small>Existing elevated exposure</small><div class="n" style="color:#E9B44C">{baseline}</div></div></div>
-                <div class="kv"><span>Input rainfall band</span><span>{rain_band}</span></div>
-                <div class="kv"><span>Input wind band</span><span>{wind_band}</span></div>
-                <div class="kv"><span>Duration</span><span>{duration} hours</span></div>'''), unsafe_allow_html=True)
-                note("No projected additional assets at risk, outages or availability values are calculated. The current platform "
-                     "lacks a validated scenario impact model and facility-level engineering thresholds.")
-            else:
-                st.info("Set scenario parameters and select Run to display the screening context.")
-    note("ARES will only display quantified impacts after a documented, validated model and defensible input evidence are implemented.")
+            st.markdown(H(f'''<div style="display:flex;gap:10px">
+            <div class="sc" style="flex:1"><small>Facilities in parish</small><div class="n">{len(area)}</div></div>
+            <div class="sc" style="flex:1"><small>Scenario exposure level</small><div class="n" style="color:{s_color};font-size:22px;padding-top:7px">{esc(s_level)}</div></div>
+            <div class="sc" style="flex:1"><small>Main driver</small><div class="n" style="font-size:22px;padding-top:7px">{esc(s_driver)}</div></div></div>'''),
+                        unsafe_allow_html=True)
+            st.markdown(kv_block([
+                ("Scenario rainfall total", f"{rain_total:,.0f} mm over {duration} h"),
+                ("Sustained wind", f"{wind} km/h ({wind_ms:.1f} m/s)"),
+                ("Facilities already at elevated exposure (latest data)", baseline_elev),
+            ]), unsafe_allow_html=True)
 
+    box = card("sim_tbl", f"Facilities in {parish}", "Scenario exposure beside recorded vulnerability evidence · the two are not combined")
+    _area = area.copy()
+    if not vulnerability.empty:
+        _area = _area.merge(
+            vulnerability[["facility_id", "elevation_m", "drainage_condition", "vulnerability_evidence_status"]].drop_duplicates("facility_id"),
+            on="facility_id", how="left")
+    _area["scenario_exposure"] = s_level
+    _area["baseline_exposure"] = _area["combined_exposure"] if "combined_exposure" in _area else None
+    box.markdown(html_table(
+        _area,
+        columns=["facility_name", "sector", "baseline_exposure", "scenario_exposure", "elevation_m",
+                 "drainage_condition", "vulnerability_evidence_status"],
+        headers={"facility_name": "Facility", "baseline_exposure": "Latest observed", "scenario_exposure": "Scenario",
+                 "elevation_m": "Elevation (m)", "drainage_condition": "Drainage",
+                 "vulnerability_evidence_status": "Vulnerability evidence"},
+        limit=60, num_cols=("elevation_m",), empty="No facilities are recorded in this parish."), unsafe_allow_html=True)
 
-    st.divider()
-    page_header(
-        "Historical Storm Replay",
-        "Review recorded historical storm tracks and identify facilities with historical track exposure."
-    )
+    note("The scenario is scored with the same fixed bands ARES uses for observed seven-day rainfall and wind. Total rainfall is "
+         "intensity multiplied by duration, so this shows the exposure level the conditions would represent, not what would happen "
+         "to a facility. ARES does not model flooding, outages or damage, and will only quantify impacts once a documented, validated "
+         "model and defensible input evidence exist.")
 
-    exposure_path = Path("Data/processed/ares_storm_exposure_results.csv")
+    section_header("Historical Storm Replay",
+                   "Review recorded historical storm tracks and identify facilities with historical track exposure.")
 
-    if not exposure_path.exists():
-        st.error("Historical storm exposure results were not found.")
+    storm_results_path = Path("Data/processed/ares_storm_exposure_results.csv")
+
+    if not storm_results_path.exists():
+        banner("amber", "Historical storm exposure results not found", "Expected file: Data/processed/ares_storm_exposure_results.csv")
     else:
-        exposure = pd.read_csv(exposure_path)
-
+        storm_results = pd.read_csv(storm_results_path)
         storms = load_storm_events()
         if storms.empty:
-            st.warning("No historical storm events are available.")
+            banner("amber", "No historical storm events", "The storm database returned no events.")
         else:
-            storm_options = storms[
-                ["storm_id", "storm_name", "season"]
-            ].drop_duplicates()
-
+            storm_options = storms[["storm_id", "storm_name", "season"]].drop_duplicates()
             storm_options["display"] = (
                 storm_options["storm_name"].fillna("Unnamed storm")
-                + " ("
-                + storm_options["season"].astype(str)
-                + ") — "
-                + storm_options["storm_id"]
+                + " (" + storm_options["season"].astype(str) + ") — " + storm_options["storm_id"]
             )
-
             selected_display = st.selectbox(
-                "Select a historical storm",
-                storm_options["display"].tolist(),
-                key="historical_replay_storm"
-            )
+                "Select a historical storm", storm_options["display"].tolist(), key="historical_replay_storm")
+            selected_storm_id = storm_options.loc[storm_options["display"] == selected_display, "storm_id"].iloc[0]
 
-            selected_storm_id = storm_options.loc[
-                storm_options["display"] == selected_display,
-                "storm_id"
-            ].iloc[0]
-
-            storm_exposure = exposure[
-                exposure["storm_id"] == selected_storm_id
-            ].copy()
-
+            storm_exposure = storm_results[storm_results["storm_id"] == selected_storm_id].copy()
             track = load_storm_track_points(selected_storm_id)
 
             if storm_exposure.empty:
-                st.warning("No facility exposure records were found for this storm.")
+                banner("amber", "No facility records for this storm", "No exposure results exist for the selected storm.")
             else:
-                st.subheader("Historical exposure summary")
+                exposed = storm_exposure[storm_exposure["track_points_within_50km"].fillna(0) > 0].copy()
+                close_100 = storm_exposure[storm_exposure["track_points_within_100km"].fillna(0) > 0].copy()
 
-                exposed = storm_exposure[
-                    storm_exposure["track_points_within_50km"].fillna(0) > 0
-                ].copy()
+                kpi_row([
+                    ("Facilities assessed", len(storm_exposure), "Against the recorded track", "#4CC9E0", "building"),
+                    ("Within 50 km of track", len(exposed), "At least one track point", "#F07178", "warn"),
+                    ("Within 100 km of track", len(close_100), "At least one track point", "#E9B44C", "warn"),
+                ])
+                st.caption("These are track-proximity screening results, not confirmed facility damage or measured facility-level wind conditions.")
 
-                close_100 = storm_exposure[
-                    storm_exposure["track_points_within_100km"].fillna(0) > 0
-                ].copy()
+                box = card("storm_tbl", "Closest historical approaches", "Sorted by closest approach to the recorded track")
+                box.markdown(html_table(
+                    storm_exposure.sort_values("closest_approach_km"),
+                    columns=["facility_name", "sector", "parish", "closest_approach_km", "closest_approach_time_utc",
+                             "wind_at_closest_approach_kt", "track_points_within_50km", "max_wind_within_50km_kt"],
+                    headers={"facility_name": "Facility", "closest_approach_km": "Closest (km)",
+                             "closest_approach_time_utc": "Closest approach (UTC)",
+                             "wind_at_closest_approach_kt": "Track wind (kt)",
+                             "track_points_within_50km": "Points ≤ 50 km", "max_wind_within_50km_kt": "Max track wind ≤ 50 km (kt)"},
+                    limit=40, num_cols=("closest_approach_km", "wind_at_closest_approach_kt",
+                                        "track_points_within_50km", "max_wind_within_50km_kt")), unsafe_allow_html=True)
 
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Facilities assessed", len(storm_exposure))
-                c2.metric("Within 50 km of track", len(exposed))
-                c3.metric("Within 100 km of track", len(close_100))
-
-                st.caption(
-                    "These are track-proximity screening results, not confirmed "
-                    "facility damage or measured facility-level wind conditions."
-                )
-
-                st.subheader("Facilities with closest historical approaches")
-
-                display_columns = [
-                    "facility_name",
-                    "sector",
-                    "parish",
-                    "closest_approach_km",
-                    "closest_approach_time_utc",
-                    "wind_at_closest_approach_kt",
-                    "track_points_within_50km",
-                    "max_wind_within_50km_kt",
-                ]
-
-                available_columns = [
-                    col for col in display_columns
-                    if col in storm_exposure.columns
-                ]
-
-                st.dataframe(
-                    storm_exposure[available_columns].sort_values(
-                        "closest_approach_km"
-                    ),
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                st.subheader("Recorded storm track and facility locations")
-
-                if track.empty:
-                    st.warning("No track points were found for this storm.")
-                else:
-                    track_map = track.copy()
-                    track_map["latitude"] = pd.to_numeric(
-                        track_map["latitude"], errors="coerce"
-                    )
-                    track_map["longitude"] = pd.to_numeric(
-                        track_map["longitude"], errors="coerce"
-                    )
-                    track_map = track_map.dropna(
-                        subset=["latitude", "longitude"]
-                    )
-
-                    track_map["observation_time_utc"] = pd.to_datetime(
-                        track_map["observation_time_utc"],
-                        errors="coerce",
-                        utc=True
-                    )
-
-                    track_map = track_map.sort_values(
-                        "observation_time_utc"
-                    ).reset_index(drop=True)
-
-                    if track_map.empty:
-                        st.warning("The storm has no usable track coordinates.")
+                box = card("storm_map", "Recorded storm track and facility locations", "Use the slider to step through the track")
+                with box:
+                    if track.empty:
+                        st.warning("No track points were found for this storm.")
                     else:
-                        center_lat = track_map["latitude"].mean()
-                        center_lon = track_map["longitude"].mean()
+                        track_map = track.copy()
+                        track_map["latitude"] = pd.to_numeric(track_map["latitude"], errors="coerce")
+                        track_map["longitude"] = pd.to_numeric(track_map["longitude"], errors="coerce")
+                        track_map = track_map.dropna(subset=["latitude", "longitude"])
+                        track_map["observation_time_utc"] = pd.to_datetime(track_map["observation_time_utc"], errors="coerce", utc=True)
+                        track_map = track_map.sort_values("observation_time_utc").reset_index(drop=True)
 
-                        replay_map = folium.Map(
-                            location=[center_lat, center_lon],
-                            zoom_start=5,
-                            tiles="OpenStreetMap",
-                            control_scale=True
-                        )
-
-                        
-                        track_coordinates = list(zip(
-                            track_map["latitude"],
-                            track_map["longitude"]
-                        ))
-
-                        if len(track_map) > 1:
-                            replay_index = st.slider(
-                                "Storm timeline — observation point",
-                                min_value=0,
-                                max_value=len(track_map) - 1,
-                                value=len(track_map) - 1,
-                                key=f"storm_replay_index_{selected_storm_id}"
-                            )
+                        if track_map.empty:
+                            st.warning("The storm has no usable track coordinates.")
                         else:
-                            replay_index = 0
+                            replay_map = base_map([track_map["latitude"].mean(), track_map["longitude"].mean()], 5)
 
-                        current_point = track_map.iloc[replay_index]
+                            if len(track_map) > 1:
+                                replay_index = st.slider(
+                                    "Storm timeline — observation point", min_value=0, max_value=len(track_map) - 1,
+                                    value=len(track_map) - 1, key=f"storm_replay_index_{selected_storm_id}")
+                            else:
+                                replay_index = 0
 
-                        observation_time = current_point["observation_time_utc"]
-                        wind_kt = current_point.get(
-                            "maximum_sustained_wind_kt"
-                        )
+                            current_point = track_map.iloc[replay_index]
+                            observation_time = current_point["observation_time_utc"]
+                            wind_kt = current_point.get("maximum_sustained_wind_kt")
+                            time_text = (observation_time.strftime("%Y-%m-%d %H:%M UTC")
+                                         if pd.notna(observation_time) else "Time unavailable")
+                            wind_text = f"{float(wind_kt):.0f} kt" if pd.notna(wind_kt) else "Not recorded"
+                            st.caption(f"Observation {replay_index + 1} of {len(track_map)} · {time_text} · Recorded track wind: {wind_text}")
 
-                        time_text = (
-                            observation_time.strftime("%Y-%m-%d %H:%M UTC")
-                            if pd.notna(observation_time)
-                            else "Time unavailable"
-                        )
-
-                        wind_text = (
-                            f"{float(wind_kt):.0f} kt"
-                            if pd.notna(wind_kt)
-                            else "Not recorded"
-                        )
-
-                        st.caption(
-                            f"Observation {replay_index + 1} of {len(track_map)}"
-                            f" · {time_text} · Recorded track wind: {wind_text}"
-                        )
-
-                        visible_track = track_coordinates[:replay_index + 1]
-
-                        if len(visible_track) >= 2:
-                            folium.PolyLine(
-                                visible_track,
-                                color="red",
-                                weight=3,
-                                tooltip="Historical storm track"
-                            ).add_to(replay_map)
-
-                        folium.CircleMarker(
-                            location=[
-                                current_point["latitude"],
-                                current_point["longitude"]
-                            ],
-                            radius=9,
-                            color="darkred",
-                            fill=True,
-                            fill_color="red",
-                            fill_opacity=1,
-                            tooltip=f"{time_text} | Wind: {wind_text}"
-                        ).add_to(replay_map)
-
-
-                       
-
-                        facility_locations = facilities.copy()
-                        facility_locations["latitude"] = pd.to_numeric(
-                            facility_locations["latitude"], errors="coerce"
-                        )
-                        facility_locations["longitude"] = pd.to_numeric(
-                            facility_locations["longitude"], errors="coerce"
-                        )
-
-                        facility_locations = facility_locations.dropna(
-                            subset=["latitude", "longitude"]
-                        )
-
-                        exposed_ids = set(
-                            exposed["ares_asset_id"].dropna().astype(str)
-                        )
-
-                        for _, facility in facility_locations.iterrows():
-                            asset_id = str(facility["ares_asset_id"])
-                            is_exposed = asset_id in exposed_ids
-
+                            visible_track = list(zip(track_map["latitude"], track_map["longitude"]))[:replay_index + 1]
+                            if len(visible_track) >= 2:
+                                folium.PolyLine(visible_track, color="#F07178", weight=3, tooltip="Historical storm track").add_to(replay_map)
                             folium.CircleMarker(
-                                location=[
-                                    facility["latitude"],
-                                    facility["longitude"]
-                                ],
-                                radius=7 if is_exposed else 4,
-                                color="#E85D5D" if is_exposed else "#269B75",
-                                fill=True,
-                                fill_opacity=0.85,
-                                tooltip=(
-                                    str(facility["facility_name"])
-                                    + (" — within 50 km of track" if is_exposed
-                                       else " — no track point within 50 km")
-                                )
-                            ).add_to(replay_map)
+                                location=[current_point["latitude"], current_point["longitude"]], radius=9,
+                                color="#D6455D", fill=True, fill_color="#F07178", fill_opacity=1,
+                                tooltip=f"{time_text} | Wind: {wind_text}").add_to(replay_map)
 
-                        st_folium(
-                            replay_map,
-                            use_container_width=True,
-                            height=550,
-                            key="historical_storm_replay_map"
-                        )
+                            facility_locations = facilities.copy()
+                            facility_locations["latitude"] = pd.to_numeric(facility_locations["latitude"], errors="coerce")
+                            facility_locations["longitude"] = pd.to_numeric(facility_locations["longitude"], errors="coerce")
+                            facility_locations = facility_locations.dropna(subset=["latitude", "longitude"])
+                            exposed_ids = set(exposed["ares_asset_id"].dropna().astype(str))
 
-                        st.caption(
-                            "Red line and points: recorded storm track. "
-                            "Red facility markers: at least one recorded track "
-                            "point within 50 km. Green markers: no recorded "
-                            "track point within 50 km."
-                        )
+                            for _, facility in facility_locations.iterrows():
+                                is_exposed = str(facility["ares_asset_id"]) in exposed_ids
+                                folium.CircleMarker(
+                                    location=[facility["latitude"], facility["longitude"]],
+                                    radius=7 if is_exposed else 4,
+                                    color="#F07178" if is_exposed else "#35D399",
+                                    fill=True, fill_opacity=0.85,
+                                    tooltip=str(facility["facility_name"]) + (
+                                        " — within 50 km of track" if is_exposed else " — no track point within 50 km"),
+                                ).add_to(replay_map)
 
-
+                            replay_map.get_root().html.add_child(folium.Element(legend_box(
+                                "Storm replay", [("#F07178", "Track / within 50 km"), ("#35D399", "No track point within 50 km")])))
+                            st_folium(replay_map, use_container_width=True, height=550, key="historical_storm_replay_map", returned_objects=[])
+                            st.caption("Red line and points: recorded storm track. Red facility markers: at least one recorded track "
+                                       "point within 50 km. Green markers: none within 50 km.")
 
 elif page == "Alerts":
 
     page_header(
         "Alerts & Advisories",
-        "ARES alert monitoring, investigation and management centre."
+        "Weather-driven alerts, official warnings and operational advisories, with investigation and audit history."
     )
 
-    # --------------------------------------------------
-    # SYNC GENERATED ALERTS
-    # --------------------------------------------------
+    feed_banners()
 
-    sync_generated_alerts(alerts)
+    if alert_sync.get("error"):
+        banner("red", "Alert register could not be updated", esc(alert_sync["error"]))
+    elif alert_sync.get("closed"):
+        banner("cyan", "Alerts closed automatically",
+               f"{alert_sync['closed']} untouched alert(s) were resolved because their condition is no longer present. "
+               "Acknowledged or investigated alerts are never closed automatically.")
 
-    # --------------------------------------------------
-    # LOAD MANAGED ALERTS
-    # --------------------------------------------------
+    if dq_counts:
+        _parts = []
+        if dq_counts.get("Environmental data-quality advisory"):
+            _parts.append(f"{dq_counts['Environmental data-quality advisory']} facilities have exposure data older than the "
+                          "freshness limit")
+        if dq_counts.get("Infrastructure evidence advisory"):
+            _parts.append(f"{dq_counts['Infrastructure evidence advisory']} facilities have incomplete vulnerability evidence")
+        banner("cyan", "Data-quality notices", "; ".join(_parts) + ". These describe the data, not a hazard, so they are summarised here "
+               "instead of being raised as one alert per facility.")
 
     managed_alerts = get_managed_alerts()
 
     if not managed_alerts:
 
-        st.success("No alerts currently generated.")
+        banner("green", "No alerts recorded", "No alert has been generated yet.")
 
     else:
 
         alert_df = pd.DataFrame(managed_alerts)
-
-        # --------------------------------------------------
-        # ALERT SUMMARY
-        # --------------------------------------------------
-
-        total = len(alert_df)
-
-        new_count = (alert_df["status"] == "New").sum()
-
-        acknowledged_count = (
-            alert_df["status"] == "Acknowledged"
-        ).sum()
-
-        investigation_count = (
-            alert_df["status"] == "Under Investigation"
-        ).sum()
-
-        resolved_count = (
-            alert_df["status"] == "Resolved"
-        ).sum()
-
-        critical_count = (
-            alert_df["priority"] == "Critical"
-        ).sum()
-
-        warning_count = (
-            alert_df["priority"] == "Warning"
-        ).sum()
-
-        st.subheader("Alert Management Overview")
-
-        metric_columns = st.columns(3)
-
-        metric_columns[0].metric(
-            "Total Alerts",
-            total
-        )
-
-        metric_columns[1].metric(
-            "New Alerts",
-            new_count
-        )
-
-        metric_columns[2].metric(
-            "Under Investigation",
-            investigation_count
-        )
-
-        metric_columns = st.columns(3)
-
-        metric_columns[0].metric(
-            "Acknowledged",
-            acknowledged_count
-        )
-
-        metric_columns[1].metric(
-            "Resolved",
-            resolved_count
-        )
-
-        metric_columns[2].metric(
-            "Critical / Warning",
-            f"{critical_count} / {warning_count}"
-        )
-
-        st.divider()
-
-        # --------------------------------------------------
-        # FILTERS
-        # --------------------------------------------------
-
-        st.subheader("Generated and Managed Alerts")
-
-        filter_columns = st.columns(2)
-
-        with filter_columns[0]:
-
-            selected_status = st.selectbox(
-                "Filter by status",
-                [
-                    "All",
-                    "New",
-                    "Acknowledged",
-                    "Under Investigation",
-                    "Resolved",
-                ],
-                key="ares_alert_status_filter",
-            )
-
-        with filter_columns[1]:
-
-            selected_priority = st.selectbox(
-                "Filter by priority",
-                [
-                    "All",
-                    "Critical",
-                    "Warning",
-                    "Advisory",
-                    "Information",
-                ],
-                key="ares_alert_priority_filter",
-            )
-
-        shown = alert_df.copy()
-
-        if selected_status != "All":
-
-            shown = shown[
-                shown["status"] == selected_status
-            ]
-
-        if selected_priority != "All":
-
-            shown = shown[
-                shown["priority"] == selected_priority
-            ]
-
-        st.caption(
-            f"Showing {len(shown)} of {total} managed alerts."
-        )
-
-        # --------------------------------------------------
-        # ALERT TABLE
-        # --------------------------------------------------
-
-        display_columns = [
-            "ares_asset_id",
-            "facility_name",
-            "alert_type",
-            "priority",
-            "status",
-            "assigned_to",
-            "assessment_date",
-        ]
-
-        display_columns = [
-            column for column in display_columns
-            if column in shown.columns
-        ]
-
-        st.dataframe(
-            shown[display_columns],
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        st.divider()
-
-        # --------------------------------------------------
-        # INDIVIDUAL ALERT MANAGEMENT
-        # --------------------------------------------------
-
-        st.subheader("Manage Individual Alert")
-
-        if not shown.empty:
-
-            alert_options = {}
-
-            for _, row in shown.iterrows():
-
-                label = (
-                    f"{row['facility_name']} | "
-                    f"{row['alert_type']} | "
-                    f"{row['priority']} | "
-                    f"{row['status']}"
-                )
-
-                alert_options[label] = row["alert_id"]
-
-            selected_alert_label = st.selectbox(
-                "Select an alert",
-                list(alert_options.keys()),
-                key="ares_selected_managed_alert",
-            )
-
-            selected_alert_id = alert_options[
-                selected_alert_label
-            ]
-
-            selected_alert = next(
-                item for item in managed_alerts
-                if item["alert_id"] == selected_alert_id
-            )
-
-            st.markdown(
-                f"**Facility:** {selected_alert['facility_name']}"
-            )
-
-            st.markdown(
-                f"**Alert:** {selected_alert['alert_type']}"
-            )
-
-            st.markdown(
-                f"**Message:** {selected_alert['message']}"
-            )
-
-            st.markdown(
-                f"**Explanation:** {selected_alert['explanation']}"
-            )
-
-            st.markdown(
-                f"**Assessment date:** "
-                f"{selected_alert['assessment_date']}"
-            )
-
-            st.markdown(
-                f"**Current status:** "
-                f"{selected_alert['status']}"
-            )
-
-            st.markdown(
-                f"**Current priority:** "
-                f"{selected_alert['priority']}"
-            )
-
-            st.divider()
-
-            # --------------------------------------------------
-            # UPDATE FORM
-            # --------------------------------------------------
-
-            with st.form(
-                key=f"ares_alert_update_{selected_alert_id}"
-            ):
-
-                st.markdown("### Update Alert")
-
-                status_options = [
-                    "New",
-                    "Acknowledged",
-                    "Under Investigation",
-                    "Resolved",
-                ]
-
-                priority_options = [
-                    "Information",
-                    "Advisory",
-                    "Warning",
-                    "Critical",
-                ]
-
-                current_status = selected_alert["status"]
-
-                current_priority = selected_alert["priority"]
-
-                new_status = st.selectbox(
-                    "Alert status",
-                    status_options,
-                    index=(
-                        status_options.index(current_status)
-                        if current_status in status_options
-                        else 0
-                    ),
-                )
-
-                new_priority = st.selectbox(
-                    "Alert priority",
-                    priority_options,
-                    index=(
-                        priority_options.index(current_priority)
-                        if current_priority in priority_options
-                        else 0
-                    ),
-                )
-
-                current_assignee = (
-                    selected_alert.get("assigned_to") or ""
-                )
-
-                assigned_to = st.text_input(
-                    "Assign to analyst or team",
-                    value=current_assignee,
-                )
-
-                investigation_notes = st.text_area(
-                    "Investigation notes",
-                    placeholder=(
-                        "Enter verification findings, "
-                        "actions taken or investigation updates..."
-                    ),
-                )
-
-                submitted = st.form_submit_button(
-                    "Save Alert Updates",
-                    use_container_width=True,
-                )
-
-                if submitted:
-
-                    try:
-
-                        update_alert(
-                            alert_id=selected_alert_id,
-                            status=new_status,
-                            assigned_to=assigned_to,
-                            priority=new_priority,
-                            notes=investigation_notes,
-                            performed_by="ARES Analyst",
-                        )
-
-                        st.success(
-                            "Alert management record updated successfully."
-                        )
-
-                        st.rerun()
-
-                    except Exception as error:
-
-                        st.error(
-                            f"Unable to update alert: {error}"
-                        )
-
-            # --------------------------------------------------
-            # ALERT HISTORY
-            # --------------------------------------------------
-
-            st.divider()
-
-            st.markdown("### Alert Investigation History")
-
-            history = get_alert_history(
-                selected_alert_id
-            )
-
-            if history:
-
-                history_df = pd.DataFrame(history)
-
-                history_columns = [
-                    "action",
-                    "previous_value",
-                    "new_value",
-                    "notes",
-                    "performed_by",
-                    "created_at_utc",
-                ]
-
-                history_columns = [
-                    column for column in history_columns
-                    if column in history_df.columns
-                ]
-
-                st.dataframe(
-                    history_df[history_columns],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
+        alert_df["source"] = alert_df["alert_type"].map(alert_family)
+        _parish_by_asset = dict(zip(fac["ares_asset_id"].astype(str), fac["parish"]))
+        alert_df["parish"] = alert_df["ares_asset_id"].astype(str).map(_parish_by_asset)
+        alert_df["assessment_date"] = alert_df["assessment_date"].astype(str).str[:10]
+
+        open_df = alert_df[alert_df["status"] != "Resolved"]
+        _official_value = official_summary["official_alert_count"] if official_summary["status"] == "ok" else "—"
+
+        kpi_row([
+            ("Open alerts", len(open_df), f"{len(alert_df) - len(open_df)} resolved", "#4CC9E0", "bell"),
+            ("New", int((alert_df["status"] == "New").sum()), "Awaiting acknowledgement", "#E9B44C", "warn"),
+            ("Under investigation", int((alert_df["status"] == "Under Investigation").sum()), "Being worked by an analyst", "#B79CF0", "search"),
+            ("Warning / critical", int(open_df["priority"].isin(["Warning", "Critical"]).sum()), "Open alerts", "#F07178", "warn"),
+            ("Official alerts", _official_value, "Jamaica Met Service CAP feed", "#35D399" if official_summary["status"] == "ok" else "#7F93AA", "bell"),
+        ])
+
+        box = card("alert_queue", "Alert queue", "Highest priority first")
+        with box:
+            fc1, fc2, fc3 = st.columns(3)
+            selected_status = fc1.selectbox(
+                "Status", ["Open", "All", "New", "Acknowledged", "Under Investigation", "Resolved"],
+                key="ares_alert_status_filter")
+            selected_priority = fc2.selectbox(
+                "Priority", ["Advisory and above", "All", "Critical", "Warning", "Advisory", "Information"],
+                key="ares_alert_priority_filter")
+            selected_source = fc3.selectbox(
+                "Source", ["All sources", "Official (Met Service)", "Live forecast", "Stored exposure data", "Operational status"],
+                key="ares_alert_source_filter")
+
+            shown = alert_df.copy()
+            if selected_status == "Open":
+                shown = shown[shown["status"] != "Resolved"]
+            elif selected_status != "All":
+                shown = shown[shown["status"] == selected_status]
+            if selected_priority == "Advisory and above":
+                shown = shown[shown["priority"].isin(ACTIONABLE)]
+            elif selected_priority != "All":
+                shown = shown[shown["priority"] == selected_priority]
+            if selected_source != "All sources":
+                shown = shown[shown["source"] == selected_source]
+            shown = (shown.assign(_sev=shown["priority"].map(SEVERITY_ORDER).fillna(0))
+                     .sort_values("_sev", ascending=False, kind="stable").drop(columns="_sev"))
+
+            st.caption(f"Showing {len(shown)} of {len(alert_df)} managed alerts.")
+            st.markdown(html_table(
+                shown,
+                columns=["priority", "status", "source", "alert_type", "facility_name", "parish", "assessment_date", "assigned_to"],
+                headers={"alert_type": "Alert", "facility_name": "Facility", "assessment_date": "Date",
+                         "assigned_to": "Assigned to"},
+                limit=100, empty="No alerts match these filters."), unsafe_allow_html=True)
+
+        box = card("alert_manage", "Manage selected alert", "Status, priority and assignment changes are logged")
+        with box:
+            if shown.empty:
+                st.info("No alerts match the selected filters.")
             else:
+                alert_options = {}
+                for _, row in shown.head(200).iterrows():
+                    label = (f"{row['priority']} | {row['facility_name']} | "
+                             f"{row['alert_type']} | {row['status']} | #{row['alert_id']}")
+                    alert_options[label] = row["alert_id"]
 
-                st.info(
-                    "No management history recorded yet."
+                selected_alert_label = st.selectbox(
+                    "Select an alert",
+                    list(alert_options.keys()),
+                    key="ares_selected_managed_alert",
+                )
+                selected_alert_id = alert_options[selected_alert_label]
+                selected_alert = next(
+                    item for item in managed_alerts
+                    if item["alert_id"] == selected_alert_id
                 )
 
-        else:
+                st.markdown(kv_block([
+                    ("Facility", selected_alert["facility_name"]),
+                    ("Alert", selected_alert["alert_type"]),
+                    ("Source", alert_family(selected_alert["alert_type"])),
+                    ("Parish", _parish_by_asset.get(str(selected_alert.get("ares_asset_id")))),
+                    ("Assessment date", str(selected_alert["assessment_date"])[:10]),
+                    ("Status", selected_alert["status"]),
+                    ("Priority", selected_alert["priority"]),
+                    ("Assigned to", selected_alert.get("assigned_to")),
+                ]), unsafe_allow_html=True)
+                note(f"<b>Message:</b> {esc(selected_alert['message'])}<br><br>"
+                     f"<b>Explanation:</b> {esc(selected_alert['explanation'])}")
 
-            st.info(
-                "No alerts match the selected filters."
-            )
+                with st.form(key=f"ares_alert_update_{selected_alert_id}"):
 
-    # --------------------------------------------------
-    # OPERATIONAL DISCLAIMER
-    # --------------------------------------------------
+                    st.markdown('<div class="lbl">UPDATE ALERT</div>', unsafe_allow_html=True)
+
+                    status_options = ["New", "Acknowledged", "Under Investigation", "Resolved"]
+                    priority_options = ["Information", "Advisory", "Warning", "Critical"]
+                    current_status = selected_alert["status"]
+                    current_priority = selected_alert["priority"]
+
+                    new_status = st.selectbox(
+                        "Alert status",
+                        status_options,
+                        index=(status_options.index(current_status) if current_status in status_options else 0),
+                    )
+                    new_priority = st.selectbox(
+                        "Alert priority",
+                        priority_options,
+                        index=(priority_options.index(current_priority) if current_priority in priority_options else 0),
+                    )
+                    assigned_to = st.text_input(
+                        "Assign to analyst or team",
+                        value=selected_alert.get("assigned_to") or "",
+                    )
+                    investigation_notes = st.text_area(
+                        "Investigation notes",
+                        placeholder="Enter verification findings, actions taken or investigation updates...",
+                    )
+
+                    submitted = st.form_submit_button("Save alert updates")
+
+                    if submitted:
+                        try:
+                            update_alert(
+                                alert_id=selected_alert_id,
+                                status=new_status,
+                                assigned_to=assigned_to,
+                                priority=new_priority,
+                                notes=investigation_notes,
+                                performed_by="ARES Analyst",
+                            )
+                            st.session_state["ares_flash"] = "Alert updated. The change is in the investigation history."
+                            st.rerun()
+                        except Exception as error:
+                            st.error(f"Unable to update alert: {error}")
+
+                st.markdown('<div class="lbl" style="margin-top:14px">INVESTIGATION HISTORY</div>', unsafe_allow_html=True)
+                history = get_alert_history(selected_alert_id)
+                st.markdown(html_table(
+                    pd.DataFrame(history) if history else pd.DataFrame(),
+                    columns=["created_at_utc", "action", "previous_value", "new_value", "notes", "performed_by"],
+                    headers={"created_at_utc": "When (UTC)", "previous_value": "From", "new_value": "To",
+                             "performed_by": "By"},
+                    empty="No management history recorded yet."), unsafe_allow_html=True)
 
     note(
-        "An environmental exposure advisory is not a confirmed incident. "
-        "Operational alerts are generated only from explicit Degraded "
-        "or Offline records. Unknown status is not treated as an outage. "
+        "Forecast alerts come from a model forecast at one representative town per parish and are screening advisories, "
+        "not official warnings. Official alerts are shown as issued by the Jamaica Meteorological Service and matched to "
+        "facilities by parish only. An environmental exposure advisory is not a confirmed incident. Operational alerts are "
+        "generated only from explicit Degraded or Offline records; Unknown status is not treated as an outage. "
         "Analyst verification is required before operational decisions."
     )
 
-
 elif page == "Reports":
     page_header("Reports & Data Exports", "Download current platform datasets for analyst review and further validation.")
+
+    _stamp = datetime.now(JM_TZ).strftime("%d %b %Y %H:%M UTC−5")
+    try:
+        _managed_df = pd.DataFrame(get_managed_alerts())
+    except Exception:
+        _managed_df = pd.DataFrame()
+    try:
+        _status_log = get_status_history(500)
+    except Exception:
+        _status_log = pd.DataFrame()
+
+    _elev = ["Elevated", "High", "Very High"]
+    _parish_summary = (
+        fac.groupby("parish").agg(
+            facilities=("facility_id", "size"),
+            operational=("operational_status", lambda s: int((s == "Operational").sum())),
+            degraded=("operational_status", lambda s: int((s == "Degraded").sum())),
+            offline=("operational_status", lambda s: int((s == "Offline").sum())),
+            unknown=("operational_status", lambda s: int((s == "Unknown").sum())),
+            elevated_or_higher=("combined_exposure", lambda s: int(s.isin(_elev).sum())),
+        ).reset_index()
+        if "parish" in fac and not fac.empty else pd.DataFrame()
+    )
+
     exports = [
-        ("national", "National inventory", facilities, "Download facility register (CSV)", "ares_facility_register.csv"),
-        ("integrated", "Integrated assessments", integrated, "Download integrated assessments (CSV)", "ares_integrated_assessments.csv"),
-        ("env", "Environmental observations", env, "Download environmental observations (CSV)", "ares_environmental_observations.csv"),
-        ("alerts", "Generated alerts", alerts, "Download alerts (CSV)", "ares_alerts.csv"),
+        ("national", "National inventory", fac, "ares_facility_register",
+         ["facility_id", "facility_name", "sector", "parish", "operational_status", "status_freshness", "status_as_of", "combined_exposure"]),
+        ("parish", "Parish summary", _parish_summary, "ares_parish_summary", None),
+        ("integrated", "Integrated assessments", integrated, "ares_integrated_assessments",
+         ["facility_name", "sector", "parish", "combined_exposure", "main_exposure_driver", "vulnerability_evidence_status", "integrated_assessment_status"]),
+        ("env", "Environmental observations", env, "ares_environmental_observations",
+         ["facility_id", "date", "precipitation_mm_day", "temperature_c", "wind_speed_m_s", "data_source"]),
+        ("alerts", "Current generated alerts", alerts, "ares_alerts_current",
+         ["priority", "alert_type", "facility_name", "parish", "assessment_date"]),
+        ("managed", "Managed alert register", _managed_df, "ares_alert_register",
+         ["priority", "status", "alert_type", "facility_name", "assessment_date", "assigned_to"]),
+        ("status", "Operational status history", _status_log, "ares_status_history",
+         ["changed_at_utc", "facility_name", "previous_status", "new_status", "method", "changed_by"]),
     ]
-    for key, title, df, label, fname in exports:
-        box = card(f"rep_{key}", title, f"{len(df):,} rows")
-        with box:
-            if key in ("national", "integrated"):
-                show_df(df)
-            st.download_button(label, df.to_csv(index=False).encode("utf-8"), fname, "text/csv", key=f"dl_{key}")
+
+    for key, title, df, fname, preview_cols in exports:
+        box = card(f"rep_{key}", title, f"{len(df):,} rows · generated {_stamp}")
+        if df is None or len(df) == 0:
+            box.markdown('<div class="note">Nothing to export yet.</div>', unsafe_allow_html=True)
+            continue
+        box.markdown(html_table(df, columns=preview_cols, limit=6), unsafe_allow_html=True)
+        d1, d2 = box.columns(2)
+        d1.download_button("Download CSV", df.to_csv(index=False).encode("utf-8"), f"{fname}.csv", "text/csv", key=f"dl_{key}_csv")
+        d2.download_button("Download JSON", df.to_json(orient="records", date_format="iso", indent=2).encode("utf-8"),
+                           f"{fname}.json", "application/json", key=f"dl_{key}_json")
+
+    with st.expander("Methodology and limitations"):
+        st.markdown(
+            "**Stored exposure (NASA POWER).** Daily gridded, satellite- and model-derived values at each facility's coordinates, "
+            "published with a delay. Seven-day accumulated rainfall and maximum seven-day wind are scored with fixed screening bands "
+            "defined in `Modules/exposure_assessment.py`. These are not station measurements and the bands are not locally calibrated.\n\n"
+            "**Live forecast (Open-Meteo).** Model forecast at one representative town per parish. A facility is flagged when the next "
+            "24 hours reach 25 mm (Advisory) or 50 mm (Warning) of rain, or gusts of 60 km/h (Advisory) or 90 km/h (Warning). "
+            "Forecast alerts never exceed Warning. Thresholds are screening assumptions set in `Modules/live_weather_alerts.py`.\n\n"
+            "**Official alerts (Jamaica Meteorological Service).** The public CAP feed, shown as issued and matched to facilities by parish.\n\n"
+            f"**Operational status.** Recorded from reviewed source documents or dated analyst evidence. A status shows as Ageing after "
+            f"{STATUS_CURRENT_DAYS} days and Stale after {STATUS_STALE_DAYS} days. Unknown is neither an outage nor confirmation of service.\n\n"
+            "**Vulnerability and risk.** Vulnerability is scored only from recorded evidence and is shown beside exposure. "
+            "No combined risk score is produced until the evidence is complete and a method is validated.\n\n"
+            "**Historical storms (HURDAT2).** Track proximity only; it does not show damage or local wind speed."
+        )
+
     note("Exports retain the current evidence limitations and data labels. They are research outputs, not operationally verified "
          "situation reports.")
 

@@ -392,3 +392,101 @@ def get_alert_history(alert_id):
         ).fetchall()
 
     return [dict(row) for row in rows]
+
+
+# Alert types that describe the state of the data rather than a hazard or an
+# operational event. They are summarised on the Alerts page instead of being
+# created as one managed alert per facility.
+DATA_QUALITY_ALERT_TYPES = {
+    "Infrastructure evidence advisory",
+    "Environmental data-quality advisory",
+}
+
+# Every alert type the NASA POWER based alert engine can produce.
+ENGINE_ALERT_TYPES = DATA_QUALITY_ALERT_TYPES | {
+    "Heavy rainfall exposure advisory",
+    "Wind exposure advisory",
+    "Facility environmental exposure advisory",
+    "Critical infrastructure disruption advisory",
+}
+
+
+def resolve_cleared_alerts(
+    active_alerts,
+    scope_types=(),
+    scope_prefixes=(),
+    reason="Condition no longer present in the latest ARES assessment.",
+    performed_by="ARES System",
+):
+    """
+    Close alerts whose condition has cleared.
+
+    Only alerts that are still 'New' (nobody has acknowledged or started
+    investigating them) and whose type is in scope are closed. An alert an
+    analyst has acknowledged or is investigating is never closed automatically.
+
+    active_alerts: DataFrame of the alerts that ARE currently generated for
+    this scope. Any in-scope 'New' alert that is not in it is resolved.
+    Callers must NOT call this for a feed that failed to refresh, otherwise an
+    outage would look like 'all clear'.
+    """
+
+    initialise_alert_management()
+
+    active = set()
+
+    if active_alerts is not None and not active_alerts.empty:
+        for _, row in active_alerts.iterrows():
+            active.add(_fingerprint(row.to_dict()))
+
+    scope_types = set(scope_types)
+    scope_prefixes = tuple(scope_prefixes)
+    now = _now()
+    closed = 0
+
+    with get_connection() as connection:
+
+        candidates = connection.execute(
+            """
+            SELECT alert_id, alert_fingerprint, alert_type
+            FROM managed_alerts
+            WHERE status = 'New'
+            """
+        ).fetchall()
+
+        for row in candidates:
+
+            alert_type = row["alert_type"] or ""
+            in_scope = (
+                alert_type in scope_types
+                or (scope_prefixes and alert_type.startswith(scope_prefixes))
+            )
+
+            if not in_scope or row["alert_fingerprint"] in active:
+                continue
+
+            connection.execute(
+                """
+                UPDATE managed_alerts
+                SET status = 'Resolved',
+                    resolved_at_utc = ?,
+                    updated_at_utc = ?
+                WHERE alert_id = ?
+                """,
+                (now, now, row["alert_id"]),
+            )
+
+            connection.execute(
+                """
+                INSERT INTO alert_management_history (
+                    alert_id, action, previous_value, new_value,
+                    notes, performed_by, created_at_utc
+                )
+                VALUES (?, 'status', 'New', 'Resolved', ?, ?, ?)
+                """,
+                (row["alert_id"], reason, performed_by, now),
+            )
+
+            closed += 1
+
+    return closed

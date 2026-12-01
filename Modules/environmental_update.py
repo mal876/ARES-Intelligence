@@ -86,7 +86,12 @@ def run_environmental_update(max_age_hours=24, lookback_days=14):
 
     return {
         "total_facilities": len(facilities),
-        "updated_facilities": summary.get("successful_facilities", 0),
+        "updated_facilities": (
+            int(new_data["facility_id"].nunique())
+            if new_data is not None and not new_data.empty
+            else 0
+        ),
+        "records_saved": summary.get("records_saved", 0),
         "skipped_facilities": len(skipped_facilities),
         "failed_facilities": len(failures),
         "failures": failures

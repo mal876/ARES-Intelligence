@@ -127,7 +127,7 @@ def fetch_jamaica_weather(forecast_days: int = 7, cache_minutes: int = 15):
             return {
                 "status": status,
                 "provider": "Open-Meteo Forecast API",
-                "fetched_at_jamaica": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "fetched_at_jamaica": datetime.now(timezone(timedelta(hours=-5))).strftime("%Y-%m-%d %H:%M:%S"),
                 "forecast_days": forecast_days,
                 "parish_count": len(parish_data),
                 "parishes": parish_data,
@@ -138,7 +138,7 @@ def fetch_jamaica_weather(forecast_days: int = 7, cache_minutes: int = 15):
         except Exception as exc:
             return {
                 "status": "error", "provider": "Open-Meteo Forecast API",
-                "fetched_at_jamaica": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "fetched_at_jamaica": datetime.now(timezone(timedelta(hours=-5))).strftime("%Y-%m-%d %H:%M:%S"),
                 "forecast_days": forecast_days, "parish_count": 0, "parishes": {},
                 "errors": [str(exc)],
                 "attribution": "Weather forecast data © Open-Meteo (CC BY 4.0).",
