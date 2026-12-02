@@ -63,6 +63,25 @@ from Modules.live_weather_alerts import (
 )
 from Modules.environmental_update import run_environmental_update
 from Modules.drainage_store import update_facility_drainage, load_facility_drainage
+from Modules.ares_pipeline import canonical_env, split_engine_alerts, combine_alerts, sync_alerts_to_store
+from Modules.notifications import (
+    channel_status,
+    configured_channels,
+    pending_notifications,
+    send_pending,
+    send_test,
+    get_notification_log,
+)
+from Modules.report_builder import build_situation_report, build_facility_report
+from Modules.db_backup import backup_database, ensure_daily_backup, list_backups
+from Modules.system_health import (
+    get_heartbeats,
+    table_counts,
+    integrity_check,
+    database_size_mb,
+    gemini_configured,
+    package_versions,
+)
 
 st.set_page_config(
     page_title="ARES Intelligence",
@@ -91,10 +110,10 @@ RAIN_BINS = [(1, "#6F8AA6", "< 1 mm"), (5, "#4FA3E0", "1-5"), (15, "#2F7FE6", "5
 GREY = "#7F93AA"
 MODES = ["All Intelligence", "Weather", "Operations", "Predictive Risk"]
 PAGES = ["Overview", "Intelligence Map", "Weather", "Infrastructure", "Risk Assessment",
-         "AI Intelligence", "Simulation Centre", "Alerts", "Reports"]
+         "AI Intelligence", "Simulation Centre", "Alerts", "Reports", "System Health"]
 NAV_ICONS = [":material/grid_view:", ":material/map:", ":material/cloud:", ":material/apartment:",
              ":material/warning:", ":material/psychology:", ":material/science:",
-             ":material/notifications:", ":material/description:"]
+             ":material/notifications:", ":material/description:", ":material/monitor_heart:"]
 
 ICONS = {
     "building": '<path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4M10 10h4M10 14h4M10 18h4"/>',
@@ -376,6 +395,7 @@ PRIORITY_COLOR = {"Critical": "#F07178", "Warning": "#F0914A", "Advisory": "#E9B
 ALERT_STATE_COLOR = {"New": "#4CC9E0", "Acknowledged": "#E9B44C", "Under Investigation": "#B79CF0", "Resolved": "#35D399"}
 FRESH_COLOR = {"Current": "#35D399", "Ageing": "#E9B44C", "Stale": "#F07178", "No status": "#7F93AA", "Undated": "#7F93AA"}
 REVIEW_COLOR = {"Approved": "#35D399", "Rejected": "#F07178", "Pending": "#E9B44C"}
+HEALTH_COLOR = {"OK": "#35D399", "Attention": "#E9B44C", "Problem": "#F07178", "Info": "#7F93AA"}
 PILL_COLORS = {
     "priority": PRIORITY_COLOR,
     "status": {**ALERT_STATE_COLOR, **STATUS_COLOR},
@@ -389,6 +409,7 @@ PILL_COLORS = {
     "scenario_exposure": RISK_COLOR,
     "status_freshness": FRESH_COLOR,
     "review_state": REVIEW_COLOR,
+    "health": HEALTH_COLOR,
 }
 ACTIONABLE = {"Advisory", "Warning", "Critical"}
 SEVERITY_ORDER = {"Critical": 4, "Warning": 3, "Advisory": 2, "Information": 1}
@@ -541,25 +562,7 @@ def alert_family(alert_type):
 # ---------------------------------------------------------------------
 # DATA
 # ---------------------------------------------------------------------
-def _canonical_env(environmental, facilities):
-    """
-    One observation per facility and date.
-
-    The archive holds each facility under two ID schemes (JAM-001 and
-    ARES-JAM-001). Left alone, every exposure figure is counted twice and the
-    register is joined to the older set of dates. This maps both onto the
-    register's facility_id and keeps the most recently retrieved row.
-    """
-    env_df = environmental.copy() if isinstance(environmental, pd.DataFrame) else pd.DataFrame()
-    if env_df.empty or "facility_id" not in env_df:
-        return env_df
-    mapping = {}
-    if {"ares_asset_id", "facility_id"}.issubset(facilities.columns):
-        mapping = dict(zip(facilities["ares_asset_id"].astype(str), facilities["facility_id"].astype(str)))
-    env_df["facility_id"] = env_df["facility_id"].astype(str).map(lambda v: mapping.get(v, v))
-    order = [c for c in ("facility_id", "date", "retrieved_at_utc") if c in env_df.columns]
-    env_df = env_df.sort_values(order)
-    return env_df.drop_duplicates(["facility_id", "date"], keep="last").reset_index(drop=True)
+_canonical_env = canonical_env
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -580,30 +583,8 @@ def load_ares_data():
 
 @st.cache_data(ttl=300, show_spinner=False)
 def sync_alert_store(engine_alerts, forecast_alerts, official_alerts, engine_ok, forecast_ok, official_ok):
-    """
-    Save generated alerts to the managed alert register and close 'New' alerts
-    whose condition has cleared. A feed that failed to refresh is never treated
-    as 'all clear': its alerts are left untouched.
-    """
-    result = {"saved": 0, "closed": 0, "error": None}
-    try:
-        frames = [d for d in (engine_alerts, forecast_alerts, official_alerts) if d is not None and not d.empty]
-        if frames:
-            result["saved"] = sync_generated_alerts(pd.concat(frames, ignore_index=True)) or 0
-        # Data-quality notices are now summarised, not created per facility.
-        result["closed"] += resolve_cleared_alerts(
-            None, scope_types=DATA_QUALITY_ALERT_TYPES,
-            reason="Reclassified: data-quality notices are summarised on the Alerts page.")
-        if engine_ok:
-            result["closed"] += resolve_cleared_alerts(
-                engine_alerts, scope_types=ENGINE_ALERT_TYPES - DATA_QUALITY_ALERT_TYPES)
-        if forecast_ok:
-            result["closed"] += resolve_cleared_alerts(forecast_alerts, scope_types=LIVE_ALERT_TYPES)
-        if official_ok:
-            result["closed"] += resolve_cleared_alerts(official_alerts, scope_prefixes=(OFFICIAL_ALERT_PREFIX,))
-    except Exception as exc:
-        result["error"] = str(exc)
-    return result
+    """Save alerts and close cleared ones (shared with ares_monitor.py via Modules.ares_pipeline)."""
+    return sync_alerts_to_store(engine_alerts, forecast_alerts, official_alerts, engine_ok, forecast_ok, official_ok)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -650,19 +631,8 @@ weather_live = load_jamaica_weather(7)
 cap_status = official_alerts_status()
 live_alerts, forecast_summary, official_summary = generate_live_alerts(facilities, weather_live, cap_status)
 
-if engine_alerts_all.empty:
-    engine_alerts = engine_alerts_all
-    dq_alerts = engine_alerts_all
-else:
-    _dq = engine_alerts_all["alert_type"].isin(DATA_QUALITY_ALERT_TYPES)
-    engine_alerts = engine_alerts_all[~_dq].reset_index(drop=True)
-    dq_alerts = engine_alerts_all[_dq].reset_index(drop=True)
-
-_live_frames = [d for d in (engine_alerts, live_alerts) if not d.empty]
-alerts = pd.concat(_live_frames, ignore_index=True) if _live_frames else engine_alerts.iloc[0:0].copy()
-if not alerts.empty and "priority" in alerts:
-    alerts = (alerts.assign(_sev=alerts["priority"].map(SEVERITY_ORDER).fillna(0))
-              .sort_values("_sev", ascending=False, kind="stable").drop(columns="_sev").reset_index(drop=True))
+engine_alerts, dq_alerts = split_engine_alerts(engine_alerts_all)
+alerts = combine_alerts(engine_alerts, live_alerts)
 
 forecast_alerts_df = live_alerts[live_alerts["alert_type"].isin(LIVE_ALERT_TYPES)] if not live_alerts.empty else live_alerts
 official_alerts_df = (live_alerts[live_alerts["alert_type"].astype(str).str.startswith(OFFICIAL_ALERT_PREFIX)]
@@ -840,7 +810,10 @@ st.markdown(H(f'''<div class="topbar"><div class="tb-l"><div><div class="tb-k">W
 
 _flash = st.session_state.pop("ares_flash", None)
 if _flash:
-    banner("green", "Saved", esc(_flash))
+    if isinstance(_flash, tuple):
+        banner(_flash[0], _flash[1], esc(_flash[2]))
+    else:
+        banner("green", "Saved", esc(_flash))
 
 
 # ---------------------------------------------------------------------
@@ -1089,6 +1062,123 @@ def alerts_html(limit=5):
         out += (f'<div class="al"><div class="d" style="background:{col}"></div><div><div class="p" style="color:{col}">{esc(p.upper())}'
                 f' · {esc(alert_family(title))}</div><div class="t">{esc(title[:70])}</div><div class="s">{esc(subt[:90])}</div></div></div>')
     return H(out)
+
+
+# ---------------------------------------------------------------------
+# REPORT CONTEXT (what goes into the PDF reports)
+# ---------------------------------------------------------------------
+def _data_notes():
+    notes = []
+    if obs_age_days is None:
+        notes.append(("amber", "No facility environmental observations stored",
+                      "Exposure figures are unavailable."))
+    elif obs_age_days > 3:
+        notes.append(("amber", f"Facility exposure data is {obs_age_days} days old",
+                      f"Newest NASA POWER observation: {obs_latest:%d %b %Y}. Exposure scores and stored-data alerts reflect "
+                      "that date, not today."))
+    if forecast_summary["status"] != "ok":
+        notes.append(("amber", "Live forecast unavailable",
+                      "Forecast-based advisories were not refreshed. This is not an all-clear."))
+    else:
+        notes.append(("cyan", "Live forecast", forecast_summary["message"]))
+    if official_summary["status"] != "ok":
+        notes.append(("amber", "Official alert feed unavailable",
+                      "Jamaica Met Service alerts could not be read. This is not an all-clear."))
+    return notes
+
+
+def _sitrep_ctx():
+    rows = []
+    if forecast_summary["status"] == "ok":
+        for pname, prec in weather_live["parishes"].items():
+            s = parish_forecast_summary(prec)
+            hit = (forecast_alerts_df[forecast_alerts_df["parish"].astype(str) == pname]
+                   if not forecast_alerts_df.empty else forecast_alerts_df)
+            top = max(hit["priority"], key=lambda p: SEVERITY_ORDER.get(p, 0)) if len(hit) else "—"
+            rows.append({"parish": pname, "rain_24h_mm": s["rain_24h_mm"], "max_gust_kmh": s["max_gust_kmh"],
+                         "facilities_flagged": int(hit["ares_asset_id"].nunique()) if len(hit) else 0,
+                         "highest_priority": top})
+    parish_forecast = (pd.DataFrame(rows).sort_values(["facilities_flagged", "rain_24h_mm"], ascending=False)
+                       if rows else pd.DataFrame())
+    return {
+        "generated_at": datetime.now(JM_TZ).strftime("%d %b %Y %H:%M UTC-5"),
+        "data_notes": _data_notes(),
+        "counts": {"total": len(fac), "operational": operational, "disrupted": disrupted, "unknown": unknown,
+                   "elevated": elevated, "hi_alerts": hi_alerts},
+        "official_alerts": (cap_status.get("alerts") or []) if official_summary["status"] == "ok" else None,
+        "alerts": alerts[alerts["priority"].isin(ACTIONABLE)] if "priority" in alerts else alerts,
+        "parish_forecast": parish_forecast,
+        "disrupted": fac[fac["operational_status"].isin(["Degraded", "Offline"])],
+        "top_exposure": fac.sort_values("score100", ascending=False, na_position="last").head(15),
+    }
+
+
+def _facility_ctx(facility_id):
+    row = fac[fac["facility_id"] == facility_id].iloc[0]
+    asset = row.get("ares_asset_id")
+    int_rows = integrated[integrated["ares_asset_id"] == asset] if "ares_asset_id" in integrated else pd.DataFrame()
+    ir = int_rows.iloc[0] if not int_rows.empty else {}
+    vul_rows = vulnerability[vulnerability["facility_id"] == facility_id] if not vulnerability.empty else pd.DataFrame()
+    vr = vul_rows.iloc[0] if not vul_rows.empty else {}
+
+    try:
+        managed = pd.DataFrame(get_managed_alerts())
+        managed = managed[(managed["ares_asset_id"].astype(str) == str(asset)) & (managed["status"] != "Resolved")]
+    except Exception:
+        managed = pd.DataFrame()
+
+    storms = pd.DataFrame()
+    storm_path = Path("Data/processed/ares_storm_exposure_results.csv")
+    if storm_path.exists():
+        try:
+            results = pd.read_csv(storm_path)
+            results = results[results["ares_asset_id"].astype(str) == str(asset)]
+            names = load_storm_events()[["storm_id", "storm_name", "season"]].drop_duplicates()
+            results = results.merge(names, on="storm_id", how="left").sort_values("closest_approach_km")
+            results["storm"] = results["storm_name"].fillna("Unnamed") + " (" + results["season"].astype(str) + ")"
+            storms = results.rename(columns={"closest_approach_km": "closest_km", "wind_at_closest_approach_kt": "track_wind_kt",
+                                             "track_points_within_50km": "points_50km"})
+        except Exception:
+            storms = pd.DataFrame()
+
+    ai = None
+    if st.session_state.get("ares_ai_result_asset_id") == asset and isinstance(st.session_state.get("ares_ai_result"), dict):
+        _r = st.session_state["ares_ai_result"]
+        ai = {"mode": _r.get("mode"), "provider": _r.get("provider"), "model": _r.get("model"),
+              "assessment": _r.get("assessment") or {}, "generated_at": st.session_state.get("ares_ai_generated_at", "")}
+
+    notes = _data_notes()
+    if str(row.get("status_freshness")) in ("Ageing", "Stale"):
+        notes.append(("amber", f"Recorded status is {row.get('status_freshness').lower()}",
+                      f"Last recorded {fmt_cell(row.get('status_as_of'))}. Re-verify before relying on it."))
+    return {
+        "generated_at": datetime.now(JM_TZ).strftime("%d %b %Y %H:%M UTC-5"),
+        "data_notes": notes,
+        "facility": row.to_dict(),
+        "exposure": {"combined_exposure": row.get("combined_exposure"), "main_driver": row.get("main_exposure_driver"),
+                     "date": str(ir.get("date"))[:10] if len(int_rows) else None,
+                     "rainfall_7day_mm": ir.get("rainfall_7day_mm") if len(int_rows) else None,
+                     "wind_7day_max_m_s": ir.get("wind_7day_max_m_s") if len(int_rows) else None,
+                     "explanation": ir.get("assessment_explanation") if len(int_rows) else None},
+        "vulnerability": {"elevation_m": vr.get("elevation_m") if len(vul_rows) else None,
+                          "drainage_condition": vr.get("drainage_condition") if len(vul_rows) else None,
+                          "flood_history": vr.get("flood_history") if len(vul_rows) else None,
+                          "evidence_status": vr.get("vulnerability_evidence_status") if len(vul_rows) else None,
+                          "vulnerability_class": vr.get("vulnerability_class") if len(vul_rows) else None},
+        "live": live_context_for(row.get("parish")),
+        "alerts": managed,
+        "storms": storms,
+        "ai": ai,
+    }
+
+
+# A consistent copy of the database is taken once a day, the first time ARES runs that day.
+if not st.session_state.get("ares_backup_checked"):
+    st.session_state["ares_backup_checked"] = True
+    try:
+        ensure_daily_backup()
+    except Exception:
+        pass
 
 
 # =====================================================================
@@ -1469,6 +1559,10 @@ elif page == "Weather":
         if st.button("Update NASA POWER data now", key="btn_nasa_update"):
             try:
                 with st.spinner("Contacting NASA POWER for each facility…"):
+                    try:
+                        backup_database("pre-nasa-update")
+                    except Exception:
+                        pass
                     st.session_state["nasa_update_result"] = run_environmental_update(max_age_hours=0)
                 st.cache_data.clear()
                 st.rerun()
@@ -2683,6 +2777,47 @@ elif page == "Alerts":
                              "performed_by": "By"},
                     empty="No management history recorded yet."), unsafe_allow_html=True)
 
+    box = card("alert_notify", "Notifications", "Email or webhook digest of new Warning and Critical alerts")
+    with box:
+        _ch = channel_status()
+        if not _ch["any"]:
+            banner("amber", "No notification channel is configured",
+                   "Set ARES_SMTP_HOST, ARES_EMAIL_FROM and ARES_EMAIL_TO for email, and/or ARES_WEBHOOK_URL for Slack, Teams or "
+                   "Discord, in the environment where ARES runs, then restart it. See Docs/monitoring.md.")
+        else:
+            _active = configured_channels()
+            _waiting = {c: len(pending_notifications(c)) for c in _active}
+            st.markdown(kv_block([
+                ("Channels", " · ".join(f"{c} ({_ch['email_recipients']} recipients)" if c == "email" else c for c in _active)),
+                ("Waiting to be sent", " · ".join(f"{c}: {n}" for c, n in _waiting.items())),
+            ]), unsafe_allow_html=True)
+        nb1, nb2 = st.columns(2)
+        if nb1.button("Send pending notifications", key="btn_notify_send", disabled=not _ch["any"]):
+            _res = send_pending()
+            if _res["failed"]:
+                st.session_state["ares_flash"] = ("red", "Some notifications failed",
+                                                  "; ".join(f"{c}: {r}" for c, r in _res["failed"].items()))
+            elif _res["sent"]:
+                st.session_state["ares_flash"] = ("green", "Notifications sent", ", ".join(f"{n} alert(s) on {c}" for c, n in _res["sent"].items()))
+            else:
+                st.session_state["ares_flash"] = ("cyan", "Nothing to send", "No new Warning or Critical alerts are waiting.")
+            st.rerun()
+        if nb2.button("Send test message", key="btn_notify_test", disabled=not _ch["any"]):
+            _res = send_test()
+            if _res["failed"]:
+                st.session_state["ares_flash"] = ("red", "Test failed", "; ".join(f"{c}: {r}" for c, r in _res["failed"].items()))
+            else:
+                st.session_state["ares_flash"] = ("green", "Test message sent", "Delivered on " + ", ".join(_res["sent"]) + ".")
+            st.rerun()
+        st.markdown('<div class="lbl" style="margin-top:12px">RECENT NOTIFICATIONS</div>', unsafe_allow_html=True)
+        st.markdown(html_table(
+            pd.DataFrame(get_notification_log(10)),
+            columns=["created_at_utc", "channel", "status", "priority", "facility_name", "alert_type", "detail"],
+            headers={"created_at_utc": "When (UTC)", "facility_name": "Facility", "alert_type": "Alert"},
+            empty="Nothing has been sent yet."), unsafe_allow_html=True)
+        st.caption("ARES only checks for new alerts while it is open. To raise and send alerts without the dashboard, schedule "
+                   "`python ares_monitor.py` (see Docs/monitoring.md).")
+
     note(
         "Forecast alerts come from a model forecast at one representative town per parish and are screening advisories, "
         "not official warnings. Official alerts are shown as issued by the Jamaica Meteorological Service and matched to "
@@ -2692,7 +2827,32 @@ elif page == "Alerts":
     )
 
 elif page == "Reports":
-    page_header("Reports & Data Exports", "Download current platform datasets for analyst review and further validation.")
+    page_header("Reports & Data Exports", "Printable reports and current platform datasets for analyst review and further validation.")
+    box = card("rep_pdf", "Printable reports (PDF)", "Briefing-ready documents with sources, data age and limitations")
+    with box:
+        st.markdown('<div class="lbl">NATIONAL SITUATION REPORT</div>', unsafe_allow_html=True)
+        st.caption("Alerts, official warnings, the 24-hour parish forecast, degraded or offline facilities and the highest exposure.")
+        if st.button("Prepare situation report", key="btn_prep_sitrep"):
+            with st.spinner("Building report…"):
+                st.session_state["pdf_sitrep"] = build_situation_report(_sitrep_ctx())
+        if st.session_state.get("pdf_sitrep"):
+            st.download_button("Download situation report (PDF)", st.session_state["pdf_sitrep"],
+                               f"ARES_situation_report_{datetime.now(JM_TZ):%Y%m%d_%H%M}.pdf", "application/pdf", key="dl_sitrep")
+
+        st.markdown('<div class="lbl" style="margin-top:16px">FACILITY REPORT</div>', unsafe_allow_html=True)
+        st.caption("One facility: identity, recorded status and its age, exposure, vulnerability evidence, live context, open alerts, "
+                   "storm proximity and, if you generated one this session, the AI assessment.")
+        _fr_names = dict(zip(fac["facility_id"], fac["facility_name"]))
+        _fr_pick = st.selectbox("Facility", list(fac["facility_id"]), key="rep_fac",
+                                format_func=lambda i: str(_fr_names.get(i, i)))
+        if st.button("Prepare facility report", key="btn_prep_facrep"):
+            with st.spinner("Building report…"):
+                st.session_state["pdf_facility"] = (_fr_pick, build_facility_report(_facility_ctx(_fr_pick)))
+        _made = st.session_state.get("pdf_facility")
+        if _made:
+            st.download_button(f"Download facility report: {_fr_names.get(_made[0], _made[0])}", _made[1],
+                               f"ARES_facility_{_made[0]}_{datetime.now(JM_TZ):%Y%m%d}.pdf", "application/pdf", key="dl_facrep")
+
 
     _stamp = datetime.now(JM_TZ).strftime("%d %b %Y %H:%M UTC−5")
     try:
@@ -2762,6 +2922,120 @@ elif page == "Reports":
 
     note("Exports retain the current evidence limitations and data labels. They are research outputs, not operationally verified "
          "situation reports.")
+
+elif page == "System Health":
+    page_header("System Health", "Data feeds, database, backups and configuration. Nothing secret is ever shown here.")
+
+    _beats = get_heartbeats()
+    _backups = list_backups()
+    _db_mb = database_size_mb()
+    _counts = table_counts()
+    _monitor = _beats.get("monitor")
+    try:
+        _drain_df = load_facility_drainage()
+        _drain_n = int(_drain_df["drainage_source"].fillna("").astype(str).str.strip().ne("").sum()) if not _drain_df.empty else 0
+    except Exception:
+        _drain_n = 0
+    try:
+        _open_alerts = sum(1 for a in get_managed_alerts() if a["status"] != "Resolved")
+    except Exception:
+        _open_alerts = None
+    _n_aging = int(fac["status_freshness"].isin(["Ageing", "Stale"]).sum()) if "status_freshness" in fac else 0
+    _n_known = int((fac["operational_status"] != "Unknown").sum())
+
+    _rows = []
+
+    def _chk(name, level, detail):
+        _rows.append({"check": name, "health": level, "detail": detail})
+
+    _chk("Database", "OK" if _db_mb is not None else "Problem",
+         f"{_db_mb} MB · {len(_counts)} tables" if _db_mb is not None else "Database file not found")
+    _chk("Coordinates", "OK" if unverified == 0 else "Attention",
+         f"{unverified} of {total} facility coordinates are unverified. Exposure, parish and storm results depend on them.")
+    if obs_age_days is None:
+        _chk("Stored environmental data", "Problem", "No observations stored")
+    else:
+        _chk("Stored environmental data", "OK" if obs_age_days <= 3 else "Attention",
+             f"Newest observation {obs_latest:%d %b %Y} ({obs_age_days} days ago). Update it from the Weather page or the monitor.")
+    _chk("Live forecast feed", "OK" if forecast_summary["status"] == "ok" else "Attention", forecast_summary["message"])
+    _chk("Official alert feed", "OK" if official_summary["status"] == "ok" else "Attention", official_summary["message"])
+    _chk("Operational status coverage", "OK" if _n_known == total and not _n_aging else "Attention",
+         f"{_n_known} of {total} facilities have a recorded status; {_n_aging} are ageing or stale.")
+    _chk("Drainage evidence", "OK" if _drain_n >= total else "Attention",
+         f"{_drain_n} of {total} facilities have drainage evidence with a source. Vulnerability scores cannot complete without it.")
+    if not _backups:
+        _chk("Backups", "Attention", "No backup exists yet. One is created automatically each day ARES runs.")
+    else:
+        _chk("Backups", "OK" if _backups[0]["age_hours"] <= 48 else "Attention",
+             f"Newest backup {_backups[0]['age_hours']:.0f} hours old · {len(_backups)} kept")
+    _chk("Alert register", "Info", "Unavailable" if _open_alerts is None else f"{_open_alerts} open alerts")
+    _notify_state = channel_status()
+    _chk("Notifications", "OK" if _notify_state["any"] else "Info",
+         ("Configured: " + ", ".join(configured_channels())) if _notify_state["any"] else "No channel configured (optional). See Docs/monitoring.md.")
+    if _monitor is None:
+        _chk("Monitor (ares_monitor.py)", "Info", "Has not run yet. Optional: schedule it to raise alerts when the dashboard is closed.")
+    elif _monitor["status"] != "ok":
+        _chk("Monitor (ares_monitor.py)", "Problem", f"Last run failed: {_monitor['detail']}")
+    else:
+        _age = _monitor["age_hours"]
+        _chk("Monitor (ares_monitor.py)", "OK" if (_age is not None and _age <= 3) else "Attention",
+             f"Last ran {_age:.1f} hours ago · {_monitor['detail']}" if _age is not None else "Last run time unreadable")
+    _chk("AI assessments (Gemini)", "OK" if gemini_configured() else "Info",
+         "API key is set" if gemini_configured() else "GEMINI_API_KEY is not set. The rule-based fallback is used instead.")
+
+    _ok = sum(1 for r in _rows if r["health"] == "OK")
+    _attn = sum(1 for r in _rows if r["health"] in ("Attention", "Problem"))
+    _last_backup = f"{_backups[0]['age_hours']:.0f} h ago" if _backups else "None"
+    _monitor_text = f"{_monitor['age_hours']:.1f} h ago" if (_monitor and _monitor["age_hours"] is not None) else "Never"
+    kpi_row([
+        ("Checks passing", f"{_ok} of {len(_rows)}", "Info items are optional", "#35D399", "grid"),
+        ("Needs attention", _attn, "Attention or problem", "#F07178" if _attn else "#35D399", "warn"),
+        ("Database", f"{_db_mb} MB" if _db_mb is not None else "—", f"{len(_counts)} tables", "#4CC9E0", "building"),
+        ("Last backup", _last_backup, "Automatic daily", "#4CC9E0", "bell"),
+        ("Monitor last ran", _monitor_text, "ares_monitor.py", "#B79CF0", "target"),
+    ])
+
+    box = card("health_checks", "Checks", "Green is fine; amber needs a look; grey is optional")
+    box.markdown(html_table(pd.DataFrame(_rows), columns=["check", "health", "detail"],
+                            headers={"check": "Check", "health": "Result", "detail": "Detail"}, truncate=140),
+                 unsafe_allow_html=True)
+
+    left, right = st.columns(2, gap="medium")
+    with left:
+        box = card("health_db", "Database", "Rows per table")
+        with box:
+            if st.button("Run integrity check", key="btn_integrity"):
+                try:
+                    st.session_state["ares_integrity"] = integrity_check()
+                except Exception as exc:
+                    st.session_state["ares_integrity"] = f"Could not run: {exc}"
+            _integrity = st.session_state.get("ares_integrity")
+            if _integrity is not None:
+                if _integrity == "ok":
+                    banner("green", "Integrity check passed", "SQLite reports no problems.")
+                else:
+                    banner("red", "Integrity check reported a problem", esc(_integrity))
+            st.markdown(html_table(pd.DataFrame(_counts, columns=["table", "rows"]), columns=["table", "rows"],
+                                   limit=40, num_cols=("rows",)), unsafe_allow_html=True)
+    with right:
+        box = card("health_backups", "Backups", "Taken with SQLite's own backup, safe while ARES is running")
+        with box:
+            if st.button("Back up now", key="btn_backup_now"):
+                try:
+                    _made = backup_database("manual")
+                    st.session_state["ares_flash"] = ("green", "Backup created", _made.name)
+                except Exception as exc:
+                    st.session_state["ares_flash"] = ("red", "Backup failed", str(exc))
+                st.rerun()
+            st.markdown(html_table(pd.DataFrame(_backups), columns=["name", "size_mb", "created", "age_hours"],
+                                   headers={"size_mb": "MB", "age_hours": "Hours old"}, limit=10, num_cols=("size_mb", "age_hours"),
+                                   empty="No backups yet."), unsafe_allow_html=True)
+            st.caption("To restore: close ARES, then copy a backup over Data/processed/ares_environmental.db.")
+
+    box = card("health_env", "Environment", "Versions help when asking for support")
+    _versions = package_versions()
+    box.markdown(html_table(pd.DataFrame(list(_versions.items()), columns=["component", "version"]),
+                            columns=["component", "version"], limit=20), unsafe_allow_html=True)
 
 st.markdown('<div style="border-top:1px solid #1A2A41;margin-top:26px;padding-top:12px;color:#5E7390;font-size:10px;letter-spacing:.8px">'
             'ARES INTELLIGENCE · RESEARCH PROTOTYPE · JAMAICA · VERIFY SOURCE DATA BEFORE OPERATIONAL USE</div>',

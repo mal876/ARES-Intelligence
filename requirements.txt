@@ -1,0 +1,9 @@
+streamlit>=1.40
+pandas>=2.0
+numpy
+altair>=5
+folium
+streamlit-folium
+requests
+google-genai
+reportlab
