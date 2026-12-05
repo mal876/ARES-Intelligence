@@ -1203,7 +1203,7 @@ if page == "Overview":
         box = card("map", "National intelligence map", right="")
         with box:
             mode, map_df = map_controls("ov")
-            st_folium(build_map(map_df, mode), use_container_width=True, height=470, key="ares_overview_map", returned_objects=[])
+            st_folium(build_map(map_df, mode), use_container_width=True, height=620, key="ares_full_map", returned_objects=[])
             st.caption(f"{len(map_df)} of {total} candidate facilities · {mode} layer · markers show reported status or screening "
                        "results, not verified live telemetry.")
 

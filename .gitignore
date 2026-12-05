@@ -1,21 +1,22 @@
-@"
-.env
-.env.*
-!.env.example
-
+# Python
 __pycache__/
-*.py[cod]
+*.pyc
 .venv/
 venv/
-env/
 
+# Secrets - the Gemini key must stay in an environment variable
+.env
+.streamlit/secrets.toml
+
+# Local data and backups (the app creates these)
+*.db
+!Data/processed/ares_environmental.db
+*.db-journal
+Data/processed/backups/
+
+# Editor / OS
 .vscode/
 .idea/
-
-*.db
-*.sqlite
-*.sqlite3
-
-.DS_Store
 Thumbs.db
-"@ | Set-Content .gitignore
+.DS_Store
+*.log
