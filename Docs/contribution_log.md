@@ -27,11 +27,7 @@ One row per piece of work. Add commit dates from `git log` where possible.
 | 2026-12-01:02 | Malik | Fixed all issues highlighted in the audit |
 | 2026-12-03 | Malik | Ensured that everything worked |
 
-| 2026-12-01 | [Name] | Ran the updated application on their own machine and confirmed it worked |
-| [date] | [Name] | [e.g. built the facility inventory and source document] |
-| [date] | [Name] | [e.g. original data pipeline, storm analysis, risk engine, AI integration - say which parts were written with AI help] |
-| [date] | Malik | [e.g. tested notifications / read through the alert code / rehearsed the demo] |
-| [date] | [Name] | [ ] |
+
 
 ## 3. AI assistance disclosure
 
