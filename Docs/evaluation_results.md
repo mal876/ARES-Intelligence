@@ -14,8 +14,8 @@ What can be measured honestly:
 1. **Whether facility assessments obey the rules ARES sets for itself.** The AI prompt contains 12 numbered rules (use only the evidence,
    never invent measurements, never claim unconfirmed damage, say what is missing, and so on). Every rule a program can check is checked
    the same way for both engines. This is the evaluation reported below.
-2. **Whether the logic is correct.** 63 unit tests cover forecast thresholds, official-alert mapping, alert closing, notification
-   de-duplication, status ageing, the ID-scheme fix, PDF building, backups and the evaluation checks themselves.
+2. **Whether the logic is correct.** 82 unit tests cover forecast thresholds, official-alert mapping, alert closing, notification
+   de-duplication, status ageing, the ID-scheme fix, PDF building, backups, connection diagnosis and the evaluation checks themselves.
 
 ## 2. Setup and split rule
 
@@ -103,6 +103,7 @@ shows it has not regressed. The AI is the engine at risk; its column is the info
 | Environmental refresh read a result key that did not exist | Always reported 0 facilities updated |
 | Manual status form defaulted to "Unknown" | One click could overwrite a recorded status; now requires an explicit choice |
 | Success messages shown then immediately erased by a page rerun | Users saw no confirmation; messages now persist |
+| Official alerts naming only offshore areas fell back to "whole island" | A real Met Service sea warning (rated Extreme) would have raised Critical alerts, and emails, for all 70 land facilities. Found by reading real published alerts, fixed, and covered by 6 tests |
 
 **d. Weaknesses visible in the baseline output.** It repeats boilerplate ("1988 historical storm tracks were assessed" for every
 facility), never lists potential threats, never assigns confidence, and its recommendations are generic because all 70 facilities have
@@ -131,7 +132,7 @@ Unknown one, a high-exposure one).
 ## 7. Reproduce
 
 ```bash
-python -m unittest discover -s Tests -t .             # 63 unit tests
+python -m unittest discover -s Tests -t .             # 82 unit tests
 python Tests/evaluate_assessments.py                  # baseline, offline
 python Tests/evaluate_assessments.py --ai 20          # adds Gemini (set GEMINI_API_KEY first)
 ```

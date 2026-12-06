@@ -3,7 +3,7 @@
 This document records where every dataset came from, what is in it, how it was cleaned, and every assumption behind a number ARES
 shows. Counts below were read from the project database on 3 December 2026.
 
-**Summary of what is real and what is not:** ARES uses no synthetic operational data. Facility records are team-supplied, weather and
+ARES uses no synthetic operational data. Facility records are team-supplied, weather and
 storm data come from the public sources below, and the only synthetic items are labelled hypothetical scenarios (Section 5).
 
 ## 1. Datasets, sources and terms

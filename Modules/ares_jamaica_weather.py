@@ -12,7 +12,9 @@ import xml.etree.ElementTree as ET
 from urllib.parse import urljoin, urlparse
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from Modules.net import open_url
 
 # Parish administrative/reference-town points. These are intentionally separate
 # from the ARES infrastructure inventory so weather coverage is national.
@@ -45,11 +47,12 @@ WMO_CODES = {
 }
 
 _cache = {}
+FAILURE_TTL_SECONDS = 60   # a failed fetch is retried after a minute, not after the normal cache time
 
 
 def _get_json(url: str, timeout: int = 22):
     request = Request(url, headers={"User-Agent": "ARES-Intelligence/1.0 weather-dashboard"})
-    with urlopen(request, timeout=timeout) as response:
+    with open_url(request, timeout=timeout) as response:
         if response.status != 200:
             raise RuntimeError(f"Weather provider returned HTTP {response.status}")
         return json.loads(response.read().decode("utf-8"))
@@ -58,10 +61,11 @@ def _get_json(url: str, timeout: int = 22):
 def _cached(key, ttl_seconds, loader):
     now = time.time()
     item = _cache.get(key)
-    if item and now - item[0] < ttl_seconds:
+    if item and now - item[0] < item[2]:
         return item[1]
     value = loader()
-    _cache[key] = (now, value)
+    failed = isinstance(value, dict) and value.get("status") not in (None, "ok", "partial")
+    _cache[key] = (now, value, min(ttl_seconds, FAILURE_TTL_SECONDS) if failed else ttl_seconds)
     return value
 
 
@@ -255,7 +259,7 @@ def official_alerts_status():
                 "User-Agent": "ARES-Intelligence/1.0 weather-alerts",
                 "Accept": "application/atom+xml, application/xml, text/xml, */*",
             })
-            with urlopen(request, timeout=20) as response:
+            with open_url(request, timeout=20) as response:
                 xml_text = response.read().decode("utf-8", errors="replace")
             root = ET.fromstring(xml_text)
             candidates = []
@@ -280,7 +284,7 @@ def official_alerts_status():
                 for link in links[:30]:
                     try:
                         linked_request = Request(link, headers={"User-Agent": "ARES-Intelligence/1.0 weather-alerts"})
-                        with urlopen(linked_request, timeout=12) as response:
+                        with open_url(linked_request, timeout=12) as response:
                             linked_xml = response.read().decode("utf-8", errors="replace")
                         linked_root = ET.fromstring(linked_xml)
                         if _xml_local_name(linked_root.tag) == "alert":

@@ -71,6 +71,42 @@ class OfficialAlerts(unittest.TestCase):
         df, _ = generate_official_alerts(facilities_df(), self.cap(areas=[]))
         self.assertEqual(len(df), 3)
 
+    def test_offshore_sea_warning_raises_no_facility_alerts(self):
+        # real Met Service sea warnings are rated Extreme; they must not become Critical alerts for every facility
+        df, summary = generate_official_alerts(
+            facilities_df(), self.cap(event="Thunderstorm at Sea Warning", severity="Extreme", areas=["Morant Bank area", "Pedro Bank area"]))
+        self.assertTrue(df.empty)
+        self.assertEqual(len(summary["unmatched"]), 1)
+        self.assertEqual(summary["official_alert_count"], 1)
+
+    def test_marine_event_is_not_matched_even_if_a_parish_is_named(self):
+        df, summary = generate_official_alerts(
+            facilities_df(), self.cap(event="Strong Wind and Large Waves Advisory", areas=["Kingston"]))
+        self.assertTrue(df.empty)
+        self.assertEqual(len(summary["unmatched"]), 1)
+
+    def test_portland_bight_is_the_sea_not_the_parish_of_portland(self):
+        df, summary = generate_official_alerts(facilities_df(), self.cap(areas=["Portland Bight"]))
+        self.assertTrue(df.empty)
+        self.assertEqual(len(summary["unmatched"]), 1)
+
+    def test_whole_island_wording_applies_nationwide(self):
+        df, _ = generate_official_alerts(facilities_df(), self.cap(areas=["Jamaica"]))
+        self.assertEqual(len(df), 3)
+
+    def test_waters_around_jamaica_is_not_whole_island(self):
+        df, summary = generate_official_alerts(facilities_df(), self.cap(areas=["Waters south of Jamaica"]))
+        self.assertTrue(df.empty)
+        self.assertEqual(len(summary["unmatched"]), 1)
+
+    def test_land_alert_and_sea_alert_together_only_the_land_one_counts(self):
+        cap = self.cap(areas=["St. Andrew"])
+        cap["alerts"].append({"event": "Small Craft Warning", "headline": "h", "severity": "Extreme", "areas": ["Pedro Bank"],
+                              "urgency": "Future", "certainty": "Likely", "expires": "x", "instruction": ""})
+        df, summary = generate_official_alerts(facilities_df(), cap)
+        self.assertEqual(set(df.parish), {"St. Andrew"})
+        self.assertEqual(len(summary["unmatched"]), 1)
+
     def test_feed_error_is_not_an_all_clear(self):
         df, summary = generate_official_alerts(facilities_df(), {"status": "error", "message": "down"})
         self.assertTrue(df.empty)

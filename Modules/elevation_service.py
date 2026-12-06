@@ -1,5 +1,7 @@
 
 import requests
+
+from Modules.net import requests_get
 import pandas as pd
 from datetime import datetime, timezone
 
@@ -63,7 +65,7 @@ def fetch_facility_elevations(facilities):
         )
     }
 
-    response = requests.get(
+    response = requests_get(
         ELEVATION_API_URL,
         params=params,
         timeout=30

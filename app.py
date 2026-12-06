@@ -63,6 +63,7 @@ from Modules.live_weather_alerts import (
 )
 from Modules.environmental_update import run_environmental_update
 from Modules.drainage_store import update_facility_drainage, load_facility_drainage
+from Modules.alert_engine import MAXIMUM_OBSERVATION_AGE_DAYS
 from Modules.ares_pipeline import canonical_env, split_engine_alerts, combine_alerts, sync_alerts_to_store
 from Modules.notifications import (
     channel_status,
@@ -587,9 +588,12 @@ def sync_alert_store(engine_alerts, forecast_alerts, official_alerts, engine_ok,
     return sync_alerts_to_store(engine_alerts, forecast_alerts, official_alerts, engine_ok, forecast_ok, official_ok)
 
 
-@st.cache_data(ttl=900, show_spinner=False)
 def load_jamaica_weather(forecast_days=7):
+    """Live forecast. Caching lives in the weather module: 15 minutes for a good result, 60 seconds for a failure."""
     return fetch_jamaica_weather(forecast_days=forecast_days, cache_minutes=15)
+
+
+load_jamaica_weather.clear = clear_weather_cache   # keeps the existing Retry buttons working
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -658,16 +662,19 @@ def feed_banners(compact=False):
     if obs_age_days is None:
         banner("amber", "No facility environmental observations stored",
                "Stored exposure scores and exposure alerts cannot be produced. Use the NASA POWER update on the Weather page.")
-    elif obs_age_days > 3:
+    elif obs_age_days > MAXIMUM_OBSERVATION_AGE_DAYS:
         banner("amber", f"Facility exposure data is {obs_age_days} days old",
-               f"Newest NASA POWER observation: {obs_latest:%d %b %Y}. Exposure scores, the Predictive Risk layer and stored-data "
-               "alerts reflect that date, not today. Update the archive from the Weather page.")
+               f"Newest NASA POWER observation: {obs_latest:%d %b %Y}. NASA POWER normally trails real time by a few days, so a "
+               "fresh update can still show this. Exposure scores, the Predictive Risk layer and stored-data alerts reflect that "
+               "date, not today. Update the archive from the Weather page.")
     if forecast_summary["status"] != "ok":
         banner("amber", "Live forecast unavailable",
-               "Forecast-based advisories were not refreshed. This is not an all-clear: check the Jamaica Met Service directly.")
+               f"{esc(forecast_summary['message'])} This is not an all-clear: check the Jamaica Met Service directly. "
+               "To find out why, run <code>python check_connection.py</code>.")
     if official_summary["status"] != "ok":
         banner("amber", "Official alert feed unavailable",
-               "Jamaica Met Service alerts could not be read. This is not an all-clear: check SmartAlert directly.")
+               f"{esc(official_summary['message'])} Check SmartAlert directly. "
+               "To find out why, run <code>python check_connection.py</code>.")
     elif not compact and official_summary["official_alert_count"] == 0 and forecast_summary["status"] == "ok":
         banner("green", "Live feeds connected",
                f"{forecast_summary['message']} Official Jamaica Met Service feed: no active alerts returned.")
@@ -1072,7 +1079,7 @@ def _data_notes():
     if obs_age_days is None:
         notes.append(("amber", "No facility environmental observations stored",
                       "Exposure figures are unavailable."))
-    elif obs_age_days > 3:
+    elif obs_age_days > MAXIMUM_OBSERVATION_AGE_DAYS:
         notes.append(("amber", f"Facility exposure data is {obs_age_days} days old",
                       f"Newest NASA POWER observation: {obs_latest:%d %b %Y}. Exposure scores and stored-data alerts reflect "
                       "that date, not today."))
@@ -1203,7 +1210,7 @@ if page == "Overview":
         box = card("map", "National intelligence map", right="")
         with box:
             mode, map_df = map_controls("ov")
-            st_folium(build_map(map_df, mode), use_container_width=True, height=620, key="ares_full_map", returned_objects=[])
+            st_folium(build_map(map_df, mode), use_container_width=True, height=470, key="ares_overview_map", returned_objects=[])
             st.caption(f"{len(map_df)} of {total} candidate facilities · {mode} layer · markers show reported status or screening "
                        "results, not verified live telemetry.")
 
@@ -2628,6 +2635,13 @@ elif page == "Alerts":
         banner("cyan", "Data-quality notices", "; ".join(_parts) + ". These describe the data, not a hazard, so they are summarised here "
                "instead of being raised as one alert per facility.")
 
+    if official_summary.get("unmatched"):
+        _um = official_summary["unmatched"]
+        banner("cyan", "Official alerts not matched to facilities",
+               f"{len(_um)} official alert(s) name no land parish (for example offshore marine warnings: "
+               + ", ".join(esc(u["event"]) for u in _um[:3])
+               + "), so no facility alert was created. They are listed on the Weather page; check them manually.")
+
     managed_alerts = get_managed_alerts()
 
     if not managed_alerts:
@@ -2955,7 +2969,7 @@ elif page == "System Health":
     if obs_age_days is None:
         _chk("Stored environmental data", "Problem", "No observations stored")
     else:
-        _chk("Stored environmental data", "OK" if obs_age_days <= 3 else "Attention",
+        _chk("Stored environmental data", "OK" if obs_age_days <= MAXIMUM_OBSERVATION_AGE_DAYS else "Attention",
              f"Newest observation {obs_latest:%d %b %Y} ({obs_age_days} days ago). Update it from the Weather page or the monitor.")
     _chk("Live forecast feed", "OK" if forecast_summary["status"] == "ok" else "Attention", forecast_summary["message"])
     _chk("Official alert feed", "OK" if official_summary["status"] == "ok" else "Attention", official_summary["message"])

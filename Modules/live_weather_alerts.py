@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import re
+
 import pandas as pd
 
 JM_TZ = timezone(timedelta(hours=-5))
@@ -159,6 +161,9 @@ def generate_forecast_alerts(facilities: pd.DataFrame, weather: dict, now=None):
         "message": "Live forecast could not be read, so forecast advisories were not refreshed.",
     }
     if not weather or weather.get("status") not in {"ok", "partial"} or not weather.get("parishes"):
+        reason = ((weather or {}).get("errors") or [""])[0]
+        if reason:
+            summary["message"] = f"Live forecast could not be read ({reason}), so forecast advisories were not refreshed."
         return _empty(), summary
 
     by_parish = _facilities_by_parish(facilities)
@@ -220,10 +225,42 @@ def generate_forecast_alerts(facilities: pd.DataFrame, weather: dict, now=None):
 # ---------------------------------------------------------------------
 # 2. official Jamaica Met Service CAP alerts
 # ---------------------------------------------------------------------
+# Area wording that means the whole island (compared against the whole area text, never a substring).
+WHOLE_ISLAND = {"jamaica", "islandwide", "allparishes", "entireisland", "wholeisland", "allofjamaica", "nationwide"}
+
+# Offshore and marine areas and events. These must never be matched to a land parish: "Portland Bight" is
+# a stretch of sea off the south coast, not the parish of Portland, and the Met Service rates its sea
+# warnings Extreme, which would otherwise raise Critical alerts for every facility on the island.
+MARINE_AREA = re.compile(r"\b(offshore|waters|bight|banks?|cays?|sea|seas|small craft|coastal waters)\b", re.I)
+MARINE_EVENT = re.compile(r"\b(at sea|small craft|marine|waves?)\b", re.I)
+
+
 def _parishes_in_text(areas, all_parish_keys: dict):
-    """Parishes named in a CAP alert's area descriptions (empty set = not stated)."""
-    blob = _norm(" ".join(areas or []))
+    """Land parishes named in a CAP alert's area descriptions; offshore areas are ignored."""
+    land = [a for a in (areas or []) if not MARINE_AREA.search(str(a))]
+    blob = _norm(" ".join(land))
     return {key for key in all_parish_keys if key and key in blob}
+
+
+def _alert_targets(cap, all_parish_keys: dict):
+    """
+    Which facilities an official alert applies to.
+    Returns (scope, parish keys, reason): scope is 'national', 'parishes' or 'unmatched'.
+    Unmatched alerts (offshore warnings, or no land parish named) create no facility alerts and are reported.
+    """
+    areas = cap.get("areas") or []
+    if MARINE_EVENT.search(str(cap.get("event") or "")):
+        return "unmatched", set(), "marine or offshore warning"
+    if not areas:
+        return "national", set(all_parish_keys), ""
+    if {_norm(a) for a in areas} & WHOLE_ISLAND:
+        return "national", set(all_parish_keys), ""
+    named = _parishes_in_text(areas, all_parish_keys)
+    if named:
+        return "parishes", named, ""
+    if any(MARINE_AREA.search(str(a)) for a in areas):
+        return "unmatched", set(), "offshore area"
+    return "unmatched", set(), "names no land parish"
 
 
 def generate_official_alerts(facilities: pd.DataFrame, cap_status: dict, now=None):
@@ -233,6 +270,7 @@ def generate_official_alerts(facilities: pd.DataFrame, cap_status: dict, now=Non
     summary = {
         "status": "unavailable",
         "official_alert_count": 0,
+        "unmatched": [],
         "message": (cap_status or {}).get("message", "Official alert feed unavailable."),
         "fetched_at": (cap_status or {}).get("fetched_at_utc"),
     }
@@ -252,9 +290,10 @@ def generate_official_alerts(facilities: pd.DataFrame, cap_status: dict, now=Non
         event = cap.get("event") or "Weather alert"
         severity = str(cap.get("severity") or "Unknown")
         priority = CAP_SEVERITY_TO_PRIORITY.get(severity.lower(), "Information")
-        named = _parishes_in_text(cap.get("areas"), by_parish)
-        # When the feed names no parish we treat it as national coverage.
-        targets = named or set(by_parish)
+        scope, targets, reason = _alert_targets(cap, by_parish)
+        if scope == "unmatched":
+            summary["unmatched"].append({"event": event, "severity": severity, "areas": cap.get("areas") or [], "reason": reason})
+            continue
         headline = cap.get("headline") or event
         where = ", ".join(cap.get("areas") or []) or "area not stated in the feed"
         explanation = (
@@ -273,6 +312,9 @@ def generate_official_alerts(facilities: pd.DataFrame, cap_status: dict, now=Non
                     explanation,
                 ))
 
+    if summary["unmatched"]:
+        summary["message"] = (f"{len(summary['unmatched'])} official alert(s) name no land parish (for example offshore marine "
+                              "warnings), so no facility alert was created for them.")
     return (pd.DataFrame(rows, columns=ALERT_COLUMNS) if rows else _empty()), summary
 
 

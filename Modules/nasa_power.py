@@ -3,6 +3,8 @@ from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 import requests
 
+from Modules.net import requests_get
+
 
 NASA_POWER_URL = (
     "https://power.larc.nasa.gov/api/temporal/daily/point"
@@ -106,7 +108,7 @@ def fetch_nasa_power_daily(
     ).isoformat()
 
     try:
-        response = requests.get(
+        response = requests_get(
             NASA_POWER_URL,
             params=params,
             timeout=60,
